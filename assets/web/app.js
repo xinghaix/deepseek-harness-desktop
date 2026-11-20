@@ -214,7 +214,7 @@ async function refreshDesktopUpdate() {
   try { renderDesktopUpdate(await api("UpdateStatus")); } catch (_) {}
 }
 async function run(action, success) {
-  busy = true; updateButtons();
+  busy = true; updateButtons(); await refreshDesktopUpdate();
   try { const result = await action(); if (success) success(result); }
   catch (error) { setMessage(errorText(error), true); }
   finally { busy = false; await refresh(); }
