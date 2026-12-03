@@ -9,5 +9,12 @@
       "dsh-sandbox-escalation-fix": "0.2.6",
       "dsh-web-fetch-allowlist": "0.2.3"
     }
+  },
+  {
+    "commit": "ae962c969b2928bf920925a0b8200be18806df78",
+    "plugins": {
+      "dsh-mcp-manager": "0.2.5",
+      "dsh-prompts": "0.1.8"
+    }
   }
 ]
