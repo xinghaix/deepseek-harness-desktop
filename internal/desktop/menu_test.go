@@ -26,6 +26,7 @@ func TestApplicationMenuMergesDesktopActionsIntoHostMenu(t *testing.T) {
 	closeWindowLabel := i18n.T(locale, "menu.close_window")
 	quitLabel := i18n.T(locale, "menu.quit")
 	aboutLabel := i18n.T(locale, "menu.about")
+	installOrMoveLabel := i18n.T(locale, "menu.install_or_move")
 	servicesLabel := i18n.T(locale, "menu.services")
 	hideLabel := i18n.T(locale, "menu.hide")
 	hideOthersLabel := i18n.T(locale, "menu.hide_others")
@@ -41,7 +42,7 @@ func TestApplicationMenuMergesDesktopActionsIntoHostMenu(t *testing.T) {
 			goos: "darwin",
 			host: appMenuLabel,
 			wantHost: []string{
-				aboutLabel, "-",
+				aboutLabel, installOrMoveLabel, "-",
 				openManagementLabel, openChatLabel, closeWindowLabel, "-",
 				servicesLabel, "-",
 				hideLabel, hideOthersLabel, showAllLabel, "-",

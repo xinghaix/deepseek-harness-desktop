@@ -46,9 +46,10 @@ type desktopPrefs struct {
 	eyeCareTheme          atomic.Bool
 	fullAgentPresets      atomic.Bool
 	promptOverlayMaxLines atomic.Int32
-	restoreLastSession    atomic.Bool
-	rememberWindowSize    atomic.Bool
-	themePreference       atomic.Value // string; "" = unset, or "light" | "dark" | "idea-dark" | "system"
+	restoreLastSession         atomic.Bool
+	rememberWindowSize         atomic.Bool
+	suppressMoveToApplications atomic.Bool
+	themePreference            atomic.Value // string; "" = unset, or "light" | "dark" | "idea-dark" | "system"
 	language              atomic.Value // string; "" / "system" = follow system
 	shortcuts             atomic.Value // map[string]string overrides; nil/empty = all defaults
 	shortcutsRecording    atomic.Bool  // 录制快捷键期间临时挂起菜单加速键
@@ -68,6 +69,7 @@ func (p *desktopPrefs) load() {
 	p.promptOverlayMaxLines.Store(defaultPromptOverlayMaxLines)
 	p.restoreLastSession.Store(true)
 	p.rememberWindowSize.Store(true)
+	p.suppressMoveToApplications.Store(false)
 	p.themePreference.Store("")
 	p.language.Store("")
 	p.shortcuts.Store(map[string]string(nil))
@@ -118,6 +120,9 @@ func (p *desktopPrefs) load() {
 	}
 	if prefs.RememberWindowSize != nil {
 		p.rememberWindowSize.Store(*prefs.RememberWindowSize)
+	}
+	if prefs.SuppressMoveToApplications != nil {
+		p.suppressMoveToApplications.Store(*prefs.SuppressMoveToApplications)
 	}
 	if prefs.ThemePreference != nil {
 		p.themePreference.Store(normalizeThemePreference(*prefs.ThemePreference))
@@ -234,4 +239,20 @@ func (p *desktopPrefs) getRememberWindowSize() bool {
 
 func (p *desktopPrefs) setRememberWindowSize(val bool) {
 	p.rememberWindowSize.Store(val)
+}
+
+func (p *desktopPrefs) isMoveToApplicationsSuppressed() bool {
+	return p.suppressMoveToApplications.Load()
+}
+
+func (p *desktopPrefs) setSuppressMoveToApplications(val bool) error {
+	p.suppressMoveToApplications.Store(val)
+	return desktopstate.Update(func(f *desktopstate.File) {
+		if val {
+			v := true
+			f.Prefs.SuppressMoveToApplications = &v
+		} else {
+			f.Prefs.SuppressMoveToApplications = nil
+		}
+	})
 }

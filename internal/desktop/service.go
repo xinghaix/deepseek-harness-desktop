@@ -77,6 +77,9 @@ type Service struct {
 	memoryReliefMu         sync.Mutex
 	lastMemoryCachePurgeAt time.Time
 	healthyOnce              sync.Once
+	installPromptOnce        sync.Once
+	installPromptOpen        atomic.Bool
+	installRunning           atomic.Bool
 	prestartAutoOpen         atomic.Bool
 	startupWindowMu          sync.Mutex
 	startupFallbackTimer     *time.Timer

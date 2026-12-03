@@ -28,7 +28,7 @@ help:
 	@echo "  make test                  Race tests (default + -tags wails)"
 	@echo "  make build [VERSION=...]   Build for GOOS/GOARCH (default: host)"
 	@echo "  make linux-build           Build Linux binary (GOARCH=$(GOARCH))"
-	@echo "  make darwin-build          Build macOS .app + DMG"
+	@echo "  make darwin-build          Build macOS .app + PKG"
 	@echo "  make windows-build         Build Windows .exe"
 	@echo "  make clean                 Remove $(DIST)/"
 	@echo ""

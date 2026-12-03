@@ -14,10 +14,10 @@
 ## 安装
 
 1. 打开 [Releases](https://github.com/xinghaix/deepseek-harness-desktop/releases)，下载对应平台附件：
-   - **macOS**：`deepseek-harness-desktop-darwin-arm64.dmg`（Apple Silicon）或 `deepseek-harness-desktop-darwin-amd64.dmg`（Intel）
+   - **macOS**：`deepseek-harness-desktop-darwin-arm64.pkg`（Apple Silicon）或 `deepseek-harness-desktop-darwin-amd64.pkg`（Intel）
    - **Linux**：`deepseek-harness-desktop-linux-amd64` 或 `…-arm64`
    - **Windows**：`deepseek-harness-desktop-windows-amd64.exe` 或 `…-arm64.exe`
-2. macOS：打开 DMG，把应用拖到「应用程序」。若提示来自未识别开发者，可在 Finder 中右键 → 打开。
+2. macOS：运行 `.pkg` 安装包，在安装位置中可选择「为这台电脑的所有用户安装」（`/Applications`）或「仅为我安装」（`~/Applications`）。若直接从其他目录启动 `.app`，应用内也会提示一键安装或通过应用菜单在 `/Applications` 与 `~/Applications` 间迁移。若系统拦截未公证包，可在 Finder 中右键 → 打开。
 3. 发布包为自签名、未公证；Windows 可能被 SmartScreen 拦截，属预期。
 
 也可用源码自行构建，见 [AGENTS.md](AGENTS.md)「开发命令 / 发版」。

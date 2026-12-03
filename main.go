@@ -103,6 +103,9 @@ func main() {
 	app.Event.OnApplicationEvent(events.Mac.ApplicationShouldHandleReopen, func(*application.ApplicationEvent) {
 		service.HandleAppReopen()
 	})
+	app.Event.OnApplicationEvent(events.Mac.ApplicationDidFinishLaunching, func(*application.ApplicationEvent) {
+		service.MaybePromptInstallOnLaunch()
+	})
 
 	service.StartTrayIfEnabled()
 	if !prestarting {

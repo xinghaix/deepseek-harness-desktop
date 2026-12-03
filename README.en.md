@@ -14,10 +14,10 @@ See [Releases](https://github.com/xinghaix/deepseek-harness-desktop/releases) fo
 ## Install
 
 1. Open [Releases](https://github.com/xinghaix/deepseek-harness-desktop/releases) and download your platform build:
-   - **macOS:** `deepseek-harness-desktop-darwin-arm64.dmg` (Apple Silicon) or `deepseek-harness-desktop-darwin-amd64.dmg` (Intel)
+   - **macOS:** `deepseek-harness-desktop-darwin-arm64.pkg` (Apple Silicon) or `deepseek-harness-desktop-darwin-amd64.pkg` (Intel)
    - **Linux:** `deepseek-harness-desktop-linux-amd64` or `…-arm64`
    - **Windows:** `deepseek-harness-desktop-windows-amd64.exe` or `…-arm64.exe`
-2. macOS: open the DMG and drag the app to Applications. If Gatekeeper blocks it, use Finder → Right-click → Open.
+2. macOS: run the `.pkg` installer and choose either **Install for all users** (`/Applications`) or **Install for me only** (`~/Applications`). If you launch a `.app` directly from another folder, the app also prompts to install into `/Applications` or `~/Applications` (and lets you move between them from the App menu). If Gatekeeper blocks it, use Finder → Right-click → Open.
 3. Builds are self-signed and not notarized; Windows SmartScreen prompts are expected.
 
 Building from source is covered in [AGENTS.md](AGENTS.md) (dev commands / release).

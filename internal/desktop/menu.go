@@ -32,6 +32,10 @@ type shortcutMenuDispatcher interface {
 	DispatchMenuCloseWindow() bool
 }
 
+type appInstallPrompter interface {
+	PromptInstallOrMoveApp() error
+}
+
 // ApplicationMenu 把桌面端动作放进各平台的宿主菜单，不再单独挂一个「设置」。
 // macOS 的第一个菜单就是应用菜单；Windows / Linux 没有 AppMenu role，改用「文件」。
 func ApplicationMenu(app *application.App, controller menuController) *application.Menu {
@@ -65,6 +69,13 @@ func newApplicationMenu(goos string, newMenu func() *application.Menu, controlle
 			item.SetRole(application.AppMenu)
 		}
 		addRoleItem(host, i18n.T(locale, "menu.about"), "", application.About)
+		host.Add(i18n.T(locale, "menu.install_or_move")).OnClick(func(*application.Context) {
+			if prompter, ok := controller.(appInstallPrompter); ok {
+				if err := prompter.PromptInstallOrMoveApp(); err != nil {
+					log.Printf("install/move prompt failed: %v", err)
+				}
+			}
+		})
 		host.AddSeparator()
 	}
 	addDesktopActions(host, controller, locale, shortcuts)

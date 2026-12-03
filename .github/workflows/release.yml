@@ -123,17 +123,18 @@ jobs:
           mkdir -p release
           arch="${{ matrix.goarch }}"
           os="${{ matrix.goos }}"
+          ver="${GITHUB_REF_NAME#v}"
           case "$os" in
             darwin)
               ditto -c -k --keepParent "dist/Deepseek Harness.app" \
                 "release/deepseek-harness-desktop-darwin-${arch}.zip"
-              # build.sh already wrote a DMG under dist/; copy or recreate.
-              if [ -f "dist/deepseek-harness-desktop-darwin-${arch}.dmg" ]; then
-                cp "dist/deepseek-harness-desktop-darwin-${arch}.dmg" \
-                  "release/deepseek-harness-desktop-darwin-${arch}.dmg"
+              # build.sh already wrote a PKG under dist/; copy or recreate.
+              if [ -f "dist/deepseek-harness-desktop-darwin-${arch}.pkg" ]; then
+                cp "dist/deepseek-harness-desktop-darwin-${arch}.pkg" \
+                  "release/deepseek-harness-desktop-darwin-${arch}.pkg"
               else
-                sh scripts/package-darwin-dmg.sh "dist/Deepseek Harness.app" \
-                  "release/deepseek-harness-desktop-darwin-${arch}.dmg"
+                sh scripts/package-darwin-pkg.sh "dist/Deepseek Harness.app" \
+                  "release/deepseek-harness-desktop-darwin-${arch}.pkg" "$ver" "$arch"
               fi
               ;;
             linux)

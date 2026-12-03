@@ -1,10 +1,12 @@
 """Exercise real packaging without external plugins or native build tools."""
 import os
 from pathlib import Path
+import platform
 import shutil
 import subprocess
 import tempfile
 import unittest
+import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -36,7 +38,7 @@ class BuildPackagingTest(unittest.TestCase):
                     )
                     compiler.chmod(0o755)
                     (root / "scripts/sign.sh").write_text('test -e "$1"\n')
-                    (root / "scripts/package-darwin-dmg.sh").write_text(
+                    (root / "scripts/package-darwin-pkg.sh").write_text(
                         'set -eu\ntest -d "$1"\nprintf stub > "$2"\n'
                     )
                     env = dict(os.environ, PATH=str(root) + os.pathsep + os.environ["PATH"],
@@ -55,7 +57,63 @@ class BuildPackagingTest(unittest.TestCase):
                         self.assertFalse((contents / "Resources/plugins").exists())
                         plist = (contents / "Info.plist").read_text()
                         self.assertIn("NSMicrophoneUsageDescription", plist)
-                        self.assertTrue((dist / f"deepseek-harness-desktop-darwin-{arch}.dmg").is_file())
+                        self.assertTrue((dist / f"deepseek-harness-desktop-darwin-{arch}.pkg").is_file())
+                        self.assertFalse((dist / f"deepseek-harness-desktop-darwin-{arch}.dmg").exists())
+
+    @unittest.skipUnless(platform.system() == "Darwin", "macOS pkgbuild/productbuild required")
+    def test_darwin_pkg_supports_system_and_user_applications(self):
+        self.assertFalse((ROOT / "scripts/package-darwin-dmg.sh").exists())
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bundle = root / "Deepseek Harness.app"
+            (bundle / "Contents/MacOS").mkdir(parents=True)
+            (bundle / "Contents/Resources").mkdir(parents=True)
+            shutil.copyfile(ROOT / "assets/darwin/Info.plist", bundle / "Contents/Info.plist")
+            shutil.copyfile(ROOT / "assets/darwin/icons.icns", bundle / "Contents/Resources/icons.icns")
+            exe = bundle / "Contents/MacOS/Deepseek Harness"
+            exe.write_text("#!/bin/sh\nexit 0\n")
+            exe.chmod(0o755)
+            out_pkg = root / "deepseek-harness-desktop-darwin-arm64.pkg"
+            result = subprocess.run(
+                ["sh", str(ROOT / "scripts/package-darwin-pkg.sh"), str(bundle), str(out_pkg), "0.2.3-test", "arm64"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertTrue(out_pkg.is_file())
+
+            expanded = root / "expanded"
+            expand = subprocess.run(
+                ["pkgutil", "--expand", str(out_pkg), str(expanded)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(expand.returncode, 0, expand.stdout + expand.stderr)
+
+            dist_xml = ET.fromstring((expanded / "Distribution").read_text())
+            domains = dist_xml.find("domains")
+            self.assertIsNotNone(domains)
+            self.assertEqual(domains.attrib.get("enable_localSystem"), "true")
+            self.assertEqual(domains.attrib.get("enable_currentUserHome"), "true")
+            self.assertEqual(domains.attrib.get("enable_anywhere"), "false")
+            options = dist_xml.find("options")
+            self.assertIsNotNone(options)
+            self.assertEqual(options.attrib.get("hostArchitectures"), "arm64")
+
+            pkg_info = ET.fromstring((expanded / "component.pkg/PackageInfo").read_text())
+            self.assertEqual(pkg_info.attrib.get("relocatable"), "false")
+            self.assertEqual(pkg_info.attrib.get("install-location"), "/Applications")
+            self.assertEqual(pkg_info.attrib.get("identifier"), "com.deepseek.harness.desktop")
+
+            dominfo = subprocess.run(
+                ["installer", "-pkg", str(out_pkg), "-dominfo"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(dominfo.returncode, 0, dominfo.stdout + dominfo.stderr)
+            domains_out = set(dominfo.stdout.splitlines())
+            self.assertIn("LocalSystem", domains_out)
+            self.assertIn("CurrentUserHomeDirectory", domains_out)
 
 
 if __name__ == "__main__":

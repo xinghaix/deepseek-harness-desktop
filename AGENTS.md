@@ -192,7 +192,7 @@ GOOS=darwin GOARCH=arm64 ./scripts/build.sh 0.1.1
 | `internal/dsh/desktopbridge` | 内置桌面桥接（`--patch` 覆盖） |
 | `internal/dsh/webviewboot*` | WKWebView combo / HTTP 431 补丁 |
 | `dist/` | 构建产物（git 忽略） |
-| `scripts/` | `build.sh`、签名、版本、DMG 等 |
+| `scripts/` | `build.sh`、签名、版本、macOS `.pkg` 打包等 |
 | `Makefile` | `test` / `build` / `darwin-build` / `icons` 等入口 |
 
 ## 桥接插件（实现要点）

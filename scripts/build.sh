@@ -63,7 +63,8 @@ darwin)
 	python3 scripts/stamp-plist-version.py "$bundle/Contents/Info.plist" "$version"
 	chmod 755 "$bundle/Contents/MacOS/$bundle_name"
 	sh scripts/sign.sh "$bundle"
-	sh scripts/package-darwin-dmg.sh "$bundle" "$dist/$app-darwin-$goarch.dmg"
+	rm -f "$dist/$app-darwin-$goarch.dmg"
+	sh scripts/package-darwin-pkg.sh "$bundle" "$dist/$app-darwin-$goarch.pkg" "$version" "$goarch"
 	;;
 *)
 	echo "unsupported GOOS=$goos" >&2
