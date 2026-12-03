@@ -512,3 +512,59 @@ func TestDesktopBridgeListenerRecreate(t *testing.T) {
 		t.Fatalf("recreated bridge ping failed: %d %s", response.StatusCode, body)
 	}
 }
+
+type asyncInstallUpdateHost struct {
+	routeTestBridgeHost
+	owner      *Manager
+	closeErrCh chan error
+}
+
+func (h *asyncInstallUpdateHost) InstallUpdate() error {
+	go func() {
+		// Brief delay lets serveHTTP finish writing HTTP 200 before Shutdown runs.
+		time.Sleep(20 * time.Millisecond)
+		h.closeErrCh <- h.owner.Close()
+	}()
+	return nil
+}
+
+func TestDesktopBridgeInstallUpdateAsyncCloseNoDeadlock(t *testing.T) {
+	owner := New()
+	host := &asyncInstallUpdateHost{owner: owner, closeErrCh: make(chan error, 1)}
+	owner.SetBridgeHost(host)
+	endpoint := filepath.Join(t.TempDir(), desktopBridgeEndpointName)
+	bridge, err := newDesktopBridge(owner, endpoint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner.mu.Lock()
+	owner.bridge = bridge
+	owner.mu.Unlock()
+	t.Cleanup(func() { _ = bridge.close() })
+
+	req, err := http.NewRequest(http.MethodPost, bridge.url+"/v1/install-update", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set(desktopBridgeTokenHeader, bridge.token)
+	resp, err := (&http.Client{Timeout: 2 * time.Second}).Do(req)
+	if err != nil {
+		t.Fatalf("install-update request failed: %v", err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), `"ok":true`) {
+		t.Fatalf("unexpected install-update response: %d %s", resp.StatusCode, body)
+	}
+	select {
+	case closeErr := <-host.closeErrCh:
+		if closeErr != nil {
+			t.Fatalf("async Manager.Close() returned error: %v", closeErr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for async Manager.Close()")
+	}
+}

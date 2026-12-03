@@ -10,63 +10,66 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 )
 
-func applyAndRelaunch(staged, _ string) error {
-	exe, err := os.Executable()
-	if err != nil {
-		return err
+func prepareApply(staged, _ string, identity updateIdentity) (preparedApply, error) {
+	bundle, isBundleErr := bundleFromExecutable(identity.Executable)
+	tempParent := ""
+	if isBundleErr == nil {
+		// Stage beside the target bundle so os.Rename stays on one filesystem
+		// (avoiding EXDEV) and non-writable destinations fail before touching
+		// the update transaction or installed bundle.
+		tempParent = filepath.Dir(bundle)
 	}
-	exe, err = filepath.EvalSymlinks(exe)
+	dir, err := os.MkdirTemp(tempParent, ".dsh-update-*")
 	if err != nil {
-		return err
-	}
-	dir, err := os.MkdirTemp("", "dsh-update-")
-	if err != nil {
-		return err
+		return preparedApply{}, err
 	}
 	app, err := unzipApp(staged, dir)
 	if err != nil {
-		return err
+		_ = os.RemoveAll(dir)
+		return preparedApply{}, err
 	}
 	if err := verifyPlatformBundle(app); err != nil {
-		return err
+		_ = os.RemoveAll(dir)
+		return preparedApply{}, err
 	}
-	if bundle, err := bundleFromExecutable(exe); err == nil {
-		if err := replaceDir(bundle, app); err != nil {
-			return err
+	if isBundleErr == nil {
+		return preparedApply{stagedPath: app, isBundle: true, cleanupDir: dir}, nil
+	}
+	inner := filepath.Join(app, "Contents", "MacOS", filepath.Base(identity.Executable))
+	if _, err := os.Stat(inner); err != nil {
+		inner = filepath.Join(app, "Contents", "MacOS", "Deepseek Harness")
+		if _, err2 := os.Stat(inner); err2 != nil {
+			_ = os.RemoveAll(dir)
+			return preparedApply{}, i18n.ErrorfActive("update.no_executable_in_package")
 		}
-		if _, err := UpdateTransactionPhase(TransactionReplaced); err != nil {
-			_ = restoreDir(bundle)
-			return err
-		}
-		if err := relaunchOpen(preferDisplayBundle(bundle)); err != nil {
-			_ = restoreDir(bundle)
+	}
+	return preparedApply{stagedPath: inner, isBundle: false, cleanupDir: dir}, nil
+}
+
+func commitApply(prepared preparedApply, identity updateIdentity) error {
+	if prepared.isBundle {
+		return replaceDir(identity.Target, prepared.stagedPath)
+	}
+	return replaceFile(identity.Target, prepared.stagedPath)
+}
+
+func relaunchApplied(applied AppliedUpdate) error {
+	if applied.IsBundle {
+		launchTarget := preferDisplayBundle(applied.Target)
+		if err := relaunchOpen(launchTarget); err != nil {
+			if filepath.Clean(launchTarget) != filepath.Clean(applied.Target) {
+				_ = os.Rename(launchTarget, applied.Target)
+			}
 			return err
 		}
 		return nil
 	}
-	inner := filepath.Join(app, "Contents", "MacOS", filepath.Base(exe))
-	if _, err := os.Stat(inner); err != nil {
-		inner = filepath.Join(app, "Contents", "MacOS", "Deepseek Harness")
-		if _, err2 := os.Stat(inner); err2 != nil {
-			return i18n.ErrorfActive("update.no_executable_in_package")
-		}
-	}
-	if err := replaceFile(exe, inner); err != nil {
-		return err
-	}
-	if _, err := UpdateTransactionPhase(TransactionReplaced); err != nil {
-		_ = restoreFile(exe)
-		return err
-	}
-	if err := relaunchWait(exe); err != nil {
-		_ = restoreFile(exe)
-		return err
-	}
-	return nil
+	return relaunchWait(applied.Target)
 }
 
 const macOSBundleName = "Deepseek Harness.app"
@@ -95,8 +98,8 @@ func preferDisplayBundle(bundle string) string {
 
 func replaceDir(dest, src string) error {
 	old := dest + ".old"
-	if _, err := os.Stat(old); err == nil {
-		return fmt.Errorf("update: backup already exists: %s", old)
+	if _, err := os.Lstat(old); err == nil {
+		return fmt.Errorf("%w: %s", ErrBackupExists, old)
 	} else if !os.IsNotExist(err) {
 		return err
 	}
@@ -108,10 +111,6 @@ func replaceDir(dest, src string) error {
 		return err
 	}
 	return nil
-}
-
-func restoreDir(dest string) error {
-	return restorePath(dest, dest+".old", true)
 }
 
 func unzipApp(zipPath, dest string) (string, error) {
@@ -173,7 +172,7 @@ func appPrefix(rel string) string {
 }
 
 func relaunchOpen(bundle string) error {
-	cmd := exec.Command("/bin/sh", "-c", fmt.Sprintf("while kill -0 %d 2>/dev/null; do sleep 0.2; done; exec /usr/bin/open %q", os.Getpid(), bundle))
+	cmd := exec.Command("/bin/sh", "-c", `while kill -0 "$1" 2>/dev/null; do sleep 0.2; done; exec /usr/bin/open "$2"`, "_", strconv.Itoa(os.Getpid()), bundle)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	cmd.Stdin = nil
 	cmd.Stdout = nil
@@ -182,7 +181,10 @@ func relaunchOpen(bundle string) error {
 }
 
 func relaunchWait(exe string) error {
-	cmd := exec.Command("/bin/sh", "-c", fmt.Sprintf("while kill -0 %d 2>/dev/null; do sleep 0.2; done; exec %q", os.Getpid(), exe))
+	cmd := exec.Command("/bin/sh", "-c", `while kill -0 "$1" 2>/dev/null; do sleep 0.2; done; exec "$2"`, "_", strconv.Itoa(os.Getpid()), exe)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	cmd.Stdin = nil
+	cmd.Stdout = nil
+	cmd.Stderr = nil
 	return cmd.Start()
 }

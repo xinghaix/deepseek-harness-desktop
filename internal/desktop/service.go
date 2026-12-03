@@ -41,6 +41,12 @@ type Service struct {
 	closeOnce           sync.Once
 	closeErr            error
 	nativeQuit          func() // 原生退出调用的测试适配点
+	updateInstalling    atomic.Bool
+	updateHandoff       atomic.Bool
+	updatePrepare       func(context.Context) error
+	updateApply         func() (update.AppliedUpdate, error)
+	updateRelaunch      func(update.AppliedUpdate) error
+	updateBeforeClose   func()
 	quitPromptOpen      atomic.Bool
 	quitProbeSettled    atomic.Bool
 	chatBusy            atomic.Bool

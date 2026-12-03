@@ -340,7 +340,11 @@ func (b *desktopBridge) close() error {
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
-		b.closeErr = server.Shutdown(ctx)
+		err := server.Shutdown(ctx)
+		if errors.Is(err, context.DeadlineExceeded) {
+			_ = server.Close()
+		}
+		b.closeErr = err
 	})
 	return b.closeErr
 }

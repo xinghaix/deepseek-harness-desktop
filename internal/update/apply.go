@@ -16,30 +16,93 @@ type updateIdentity struct {
 	Backup     string
 }
 
-func (u *Updater) ApplyAndRelaunch() error {
+// AppliedUpdate captures the committed replacement target produced by Apply and
+// consumed by Relaunch once the host has cleanly stopped child processes.
+type AppliedUpdate struct {
+	Executable string
+	Target     string
+	Backup     string
+	IsBundle   bool
+}
+
+func (a AppliedUpdate) identity() updateIdentity {
+	return updateIdentity{
+		Executable: a.Executable,
+		Target:     a.Target,
+		Backup:     a.Backup,
+	}
+}
+
+type preparedApply struct {
+	stagedPath string
+	isBundle   bool
+	cleanupDir string
+}
+
+func (p preparedApply) cleanup() {
+	if p.cleanupDir != "" {
+		_ = os.RemoveAll(p.cleanupDir)
+	}
+}
+
+func (u *Updater) Apply() (AppliedUpdate, error) {
 	file, name, err := u.stagedFile()
 	if err != nil {
-		return err
+		return AppliedUpdate{}, err
 	}
 	if err := u.verifyStagedArtifact(file); err != nil {
-		return u.fail(err)
+		return AppliedUpdate{}, u.fail(err)
 	}
 	identity, err := currentUpdateIdentity()
 	if err != nil {
-		return u.fail(err)
-	}
-	if _, err := beginTransaction(identity.Target, identity.Backup, identity.Executable, file); err != nil {
-		return u.fail(err)
-	}
-	if err := ensureCurrentTransactionIdentity(identity); err != nil {
-		return u.fail(err)
+		return AppliedUpdate{}, u.fail(err)
 	}
 	u.mu.Lock()
 	u.state = StateApplying
 	u.errMsg = ""
 	u.mu.Unlock()
-	if err := applyAndRelaunch(file, name); err != nil {
-		rollbackErr := RollbackTransaction()
+
+	prepared, err := prepareApply(file, name, identity)
+	if err != nil {
+		return AppliedUpdate{}, u.fail(err)
+	}
+	defer prepared.cleanup()
+
+	tx, err := beginTransaction(identity.Target, identity.Backup, identity.Executable, file)
+	if err != nil {
+		return AppliedUpdate{}, u.fail(err)
+	}
+	if err := ensureCurrentTransactionIdentity(identity); err != nil {
+		return AppliedUpdate{}, u.fail(err)
+	}
+	if err := commitApply(prepared, identity); err != nil {
+		rollbackErr := abortUncommittedTransaction(tx.ID)
+		if rollbackErr != nil {
+			return AppliedUpdate{}, u.fail(fmt.Errorf("%w (rollback failed: %v)", err, rollbackErr))
+		}
+		return AppliedUpdate{}, u.fail(err)
+	}
+	if _, err := UpdateTransactionPhase(TransactionReplaced); err != nil {
+		rollbackErr := rollbackTransactionForIdentity(identity)
+		if rollbackErr != nil {
+			return AppliedUpdate{}, u.fail(fmt.Errorf("%w (rollback failed: %v)", err, rollbackErr))
+		}
+		return AppliedUpdate{}, u.fail(err)
+	}
+	return AppliedUpdate{
+		Executable: identity.Executable,
+		Target:     identity.Target,
+		Backup:     identity.Backup,
+		IsBundle:   prepared.isBundle,
+	}, nil
+}
+
+func (u *Updater) Relaunch(applied AppliedUpdate) error {
+	if strings.TrimSpace(applied.Target) == "" || strings.TrimSpace(applied.Backup) == "" {
+		return u.fail(errors.New("update: missing applied target for relaunch"))
+	}
+	if err := relaunchApplied(applied); err != nil {
+		rollbackErr := rollbackTransactionForIdentity(applied.identity())
 		if rollbackErr != nil {
 			return u.fail(fmt.Errorf("%w (rollback failed: %v)", err, rollbackErr))
 		}
@@ -48,13 +111,21 @@ func (u *Updater) ApplyAndRelaunch() error {
 	// The platform helper has successfully spawned the relaunch command. A
 	// later process startup must call MarkHealthy before this backup is deleted.
 	if _, err := UpdateTransactionPhase(TransactionLaunched); err != nil {
-		rollbackErr := RollbackTransaction()
+		rollbackErr := rollbackTransactionForIdentity(applied.identity())
 		if rollbackErr != nil {
 			return u.fail(fmt.Errorf("%w (rollback failed: %v)", err, rollbackErr))
 		}
 		return u.fail(err)
 	}
 	return nil
+}
+
+func (u *Updater) ApplyAndRelaunch() error {
+	applied, err := u.Apply()
+	if err != nil {
+		return err
+	}
+	return u.Relaunch(applied)
 }
 
 func CleanupLeftovers() {
@@ -186,9 +257,7 @@ func replaceFile(dest, src string) error {
 	return nil
 }
 
-// restoreFile restores dest.old without deleting it first. If no backup was
-// created (the destination did not exist), any partially copied destination is
-// removed instead.
+// restorePath restores backup (target+".old") without deleting it first.
 func restorePath(target, backup string, targetExisted bool) error {
 	if filepath.Clean(backup) != filepath.Clean(target+".old") {
 		return errors.New("update: restore paths are not a target/.old pair")
@@ -214,18 +283,4 @@ func restorePath(target, backup string, targetExisted bool) error {
 	}
 	_ = os.RemoveAll(quarantine)
 	return nil
-}
-
-func restoreFile(dest string) error {
-	old := dest + ".old"
-	if _, err := os.Lstat(old); err != nil {
-		if os.IsNotExist(err) {
-			if removeErr := os.Remove(dest); removeErr != nil && !os.IsNotExist(removeErr) {
-				return removeErr
-			}
-			return nil
-		}
-		return err
-	}
-	return restorePath(dest, old, true)
 }

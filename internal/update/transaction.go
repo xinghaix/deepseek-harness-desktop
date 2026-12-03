@@ -442,6 +442,56 @@ func RollbackTransaction() error {
 	return rollbackTransactionLocked(store, tx)
 }
 
+func rollbackTransactionForIdentity(identity updateIdentity) error {
+	transactionMu.Lock()
+	defer transactionMu.Unlock()
+	store, err := defaultTransactionStore()
+	if err != nil {
+		return err
+	}
+	tx, err := store.Load()
+	if errors.Is(err, ErrNoTransaction) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if err := validateTransactionIdentity(tx, identity); err != nil {
+		return err
+	}
+	return rollbackTransactionLocked(store, tx)
+}
+
+// abortUncommittedTransaction clears an in-process TransactionApplying record
+// only when the replacement never created a backup and the original target is
+// still intact; otherwise it falls back to a full rollback.
+func abortUncommittedTransaction(txID string) error {
+	transactionMu.Lock()
+	defer transactionMu.Unlock()
+	store, err := defaultTransactionStore()
+	if err != nil {
+		return err
+	}
+	tx, err := store.Load()
+	if errors.Is(err, ErrNoTransaction) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if tx.ID == txID && tx.Phase == TransactionApplying {
+		if _, backupErr := os.Lstat(tx.Backup); os.IsNotExist(backupErr) {
+			if !tx.TargetExisted {
+				return store.Clear()
+			}
+			if _, targetErr := os.Lstat(tx.Target); targetErr == nil {
+				return store.Clear()
+			}
+		}
+	}
+	return rollbackTransactionLocked(store, tx)
+}
+
 func rollbackTransactionLocked(store *FileTransactionStore, tx TransactionState) error {
 	if tx.Backup == "" {
 		return errors.New("update: transaction backup is empty")

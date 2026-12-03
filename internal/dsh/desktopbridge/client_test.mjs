@@ -97,6 +97,8 @@ assert.match(source, /statusOpen/, "status card collapsible state missing");
 assert.match(source, /dshDesktopBridgeStatusHeader/, "collapsible status card header missing");
 assert.match(source, /dshDesktopBridgePill/, "status pill badge missing");
 assert.match(source, /dshDesktopBridgeHeaderAction/, "compact status header action missing");
+assert.doesNotMatch(source, /const looksLikeUpdate = [^\n]*endpoint === "installUpdate"/, "installUpdate returns {ok:true} and must not overwrite update snapshot");
+assert.match(source, /installingUpdateRef\.current = true/, "successful installUpdate handoff must silence post-handoff polling disconnect errors");
 assert.doesNotMatch(source, /dsh-client-ui-workspace[\\/]lib/, "desktop bridge must not patch the official workspace bundle");
 
 const react = {

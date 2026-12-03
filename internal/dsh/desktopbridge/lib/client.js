@@ -6758,6 +6758,7 @@
 			const [message, setMessage] = react.useState("");
 			const [messageKind, setMessageKind] = react.useState("error");
 			const [pending, setPending] = react.useState(false);
+			const [installingUpdate, setInstallingUpdate] = react.useState(false);
 			const [draft, setDraft] = react.useState(() => cache.draft || { executable: "", home: "", workspace: "" });
 			const [pathsOpen, setPathsOpen] = react.useState(false);
 			const [statusOpen, setStatusOpen] = react.useState(false);
@@ -6774,6 +6775,7 @@
 			const backoffRef = react.useRef(1000);
 			const timerRef = react.useRef(null);
 			const linkRef = react.useRef(link);
+			const installingUpdateRef = react.useRef(false);
 			const draftSeededRef = react.useRef(Boolean(cache.draftSeeded));
 			const draftDirtyRef = react.useRef(false);
 			linkRef.current = link;
@@ -6790,10 +6792,12 @@
 			}, [connection]);
 
 			const refresh = react.useCallback(async (signal, opts = {}) => {
+				if (installingUpdateRef.current) return;
 				const syncDraft = opts.syncDraft === true || (!draftSeededRef.current && !draftDirtyRef.current);
 				const clearMessage = opts.clearMessage === true;
 				try {
 					await ensureDesktopHandshake(connection);
+					if (installingUpdateRef.current) return;
 					setTransport(typeof window !== "undefined" ? window[TRANSPORT_STATE_GLOBAL] : undefined);
 					const [nextStatus, nextPrefs, nextUpdate, versionPayload] = await Promise.all([
 						call("status", {}, signal),
@@ -6801,6 +6805,7 @@
 						call("updateStatus", {}, signal),
 						call("appVersion", {}, signal)
 					]);
+					if (installingUpdateRef.current) return;
 					cache.status = nextStatus;
 					cache.prefs = nextPrefs;
 					cache.update = nextUpdate;
@@ -6836,7 +6841,7 @@
 					backoffRef.current = 1000;
 					if (clearMessage) setMessage("");
 				} catch (error) {
-					if (error?.name === "AbortError") return;
+					if (error?.name === "AbortError" || installingUpdateRef.current) return;
 					const nextLink = classifyLinkError(error);
 					cache.link = nextLink;
 					setLink(nextLink);
@@ -6849,8 +6854,9 @@
 			react.useEffect(() => {
 				const controller = new AbortController();
 				const tick = () => {
+					if (controller.signal.aborted || installingUpdateRef.current) return;
 					void refresh(controller.signal, { clearMessage: false }).finally(() => {
-						if (controller.signal.aborted) return;
+						if (controller.signal.aborted || installingUpdateRef.current) return;
 						const connectedNow = linkRef.current === "connected";
 						const delay = connectedNow ? 2500 : Math.min(backoffRef.current, 15000);
 						if (!connectedNow) backoffRef.current = Math.min(backoffRef.current * 1.7, 15000);
@@ -6868,7 +6874,8 @@
 			const applyInvokeValue = (endpoint, value) => {
 				if (!value || typeof value !== "object") return;
 				// Update payloads also have `state`; never treat them as DSH process status.
-				const looksLikeUpdate = value.autoCheck !== undefined || value.currentVersion !== undefined || value.latestVersion !== undefined || endpoint === "setAutoCheckUpdate" || endpoint === "checkUpdate" || endpoint === "installUpdate" || endpoint === "updateStatus";
+				// installUpdate returns { ok: true } rather than an update snapshot, so do not overwrite cache.update.
+				const looksLikeUpdate = value.autoCheck !== undefined || value.currentVersion !== undefined || value.latestVersion !== undefined || endpoint === "setAutoCheckUpdate" || endpoint === "checkUpdate" || endpoint === "updateStatus";
 				const looksLikePrefs = value.language !== undefined || value.confirmQuitWhenBusy !== undefined || value.trayEnabled !== undefined || value.closeToTray !== undefined || value.traySessionLimit !== undefined || value.deleteSessionActions !== undefined || value.hoverMessageActions !== undefined || value.chatContentVisibility !== undefined || value.eyeCareTheme !== undefined || value.fullAgentPresets !== undefined || value.themePreference !== undefined || value.promptOverlayMaxLines !== undefined || value.restoreLastSession !== undefined || value.rememberWindowSize !== undefined || value.supported !== undefined || endpoint === "setLanguage" || endpoint === "setConfirmQuitWhenBusy" || endpoint === "setTrayEnabled" || endpoint === "setCloseToTray" || endpoint === "setTraySessionLimit" || endpoint === "setDeleteSessionActions" || endpoint === "setHoverMessageActions" || endpoint === "setChatContentVisibility" || endpoint === "setEyeCareTheme" || endpoint === "setFullAgentPresets" || endpoint === "setThemePreference" || endpoint === "setPromptOverlayMaxLines" || endpoint === "setRestoreLastSession" || endpoint === "setRememberWindowSize" || endpoint === "setShortcuts" || endpoint === "prefs" || value.shortcuts !== undefined;
 				const looksLikeStatus = !looksLikeUpdate && !looksLikePrefs && (value.options !== undefined || processStates.has(value.state) || endpoint === "status" || endpoint === "start" || endpoint === "restart" || endpoint === "stop" || endpoint === "reloadChat");
 				if (looksLikeStatus) {
@@ -6910,10 +6917,23 @@
 				const heavy = opts.heavy === true;
 				const quiet = opts.quiet === true || endpoint === "reportCurrentSession" || endpoint === "clearLastSession" || endpoint === "setLanguage" || endpoint === "setConfirmQuitWhenBusy" || endpoint === "setTrayEnabled" || endpoint === "setCloseToTray" || endpoint === "setTraySessionLimit" || endpoint === "setDeleteSessionActions" || endpoint === "setHoverMessageActions" || endpoint === "setChatContentVisibility" || endpoint === "setEyeCareTheme" || endpoint === "setFullAgentPresets" || endpoint === "setThemePreference" || endpoint === "setPromptOverlayMaxLines" || endpoint === "setRestoreLastSession" || endpoint === "setRememberWindowSize" || endpoint === "setShortcuts" || endpoint === "setAutoCheckUpdate";
 				if (!quiet) setPending(true);
-				if (!okText && !quiet) setMessage("");
+				if (opts.pendingMessage) {
+					setMessage(opts.pendingMessage);
+					setMessageKind("ok");
+				} else if (!okText && !quiet) {
+					setMessage("");
+				}
 				try {
 					const value = await call(endpoint, payload);
 					applyInvokeValue(endpoint, value);
+					if (endpoint === "installUpdate") {
+						installingUpdateRef.current = true;
+						setInstallingUpdate(true);
+						if (timerRef.current) {
+							clearTimeout(timerRef.current);
+							timerRef.current = null;
+						}
+					}
 					if (okText) {
 						setMessage(okText);
 						setMessageKind("ok");
@@ -6927,7 +6947,7 @@
 					setMessage(error?.message || t("bridge.err_manage"));
 					setMessageKind("error");
 				} finally {
-					if (!quiet) setPending(false);
+					if (!quiet && !installingUpdateRef.current) setPending(false);
 				}
 			};
 
@@ -7706,9 +7726,13 @@
 												jsx("div", { className: "dshDesktopBridgeTitle", children: t("dashboard.update_title") }),
 												jsx("div", {
 													className: "dshDesktopBridgeDesc",
-													children: update?.latestVersion
-														? t("bridge.version_latest", update.latestVersion, update.currentVersion || appVersion || "—")
-														: t("bridge.version_current", update?.currentVersion || appVersion || "—")
+													children: update?.state === "downloading"
+														? t("update.downloading", update.latestVersion || "", String(Math.max(0, Math.min(100, Math.round((update.progress || 0) * 100)))))
+														: update?.state === "applying" || installingUpdate
+															? t("update.applying")
+															: update?.latestVersion
+																? t("bridge.version_latest", update.latestVersion, update.currentVersion || appVersion || "—")
+																: t("bridge.version_current", update?.currentVersion || appVersion || "—")
 												})
 											]
 										})
@@ -7744,21 +7768,21 @@
 										jsx("button", {
 											className: "dshDesktopBridgeSelector",
 											type: "button",
-											disabled: !connected || pending,
+											disabled: !connected || pending || installingUpdate,
 											onClick: () => void invoke("checkUpdate", {}, t("bridge.msg_check_update")),
 											children: t("btn.check_update")
 										}),
 										jsx("button", {
 											className: "dshDesktopBridgeSelector dshDesktopBridgePrimary",
 											type: "button",
-											disabled: !connected || pending || (update?.state !== "available" && update?.state !== "ready"),
-											onClick: () => void invoke("installUpdate", {}, t("bridge.msg_install_update")),
+											disabled: !connected || pending || installingUpdate || (update?.state !== "available" && update?.state !== "ready"),
+											onClick: () => void invoke("installUpdate", {}, t("update.installing"), { pendingMessage: t("bridge.msg_install_update") }),
 											children: t("btn.install_update")
 										}),
 										jsx("button", {
 											className: "dshDesktopBridgeSelector",
 											type: "button",
-											disabled: !connected || pending,
+											disabled: !connected || pending || installingUpdate,
 											onClick: () => void invoke("openReleasePage", {}),
 											children: t("btn.open_release")
 										})

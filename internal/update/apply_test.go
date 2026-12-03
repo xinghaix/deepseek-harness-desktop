@@ -1,9 +1,12 @@
 package update
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
+
+	"deepseek-harness-desktop/internal/desktopstate"
 )
 
 func TestRestorePathKeepsBackupIfTargetRenameFailsToComplete(t *testing.T) {
@@ -49,5 +52,103 @@ func TestReplaceFileRestoresBackupWhenApplyFails(t *testing.T) {
 	}
 	if _, err := os.Stat(dest + ".old"); !os.IsNotExist(err) {
 		t.Fatalf("backup remains after failed replace: %v", err)
+	}
+}
+
+func TestAbortUncommittedTransactionClearsApplyingWhenTargetIntact(t *testing.T) {
+	stateDir := t.TempDir()
+	t.Setenv(desktopstate.StateDirEnv, stateDir)
+	desktopstate.ResetCacheForTest()
+
+	target := filepath.Join(t.TempDir(), "desktop")
+	backup := target + ".old"
+	if err := os.WriteFile(target, []byte("current"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := BeginTransaction(target, backup, "desktop.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := abortUncommittedTransaction(tx.ID); err != nil {
+		t.Fatalf("abortUncommittedTransaction: %v", err)
+	}
+	if _, err := LoadTransaction(); !errors.Is(err, ErrNoTransaction) {
+		t.Fatalf("expected cleared transaction, got: %v", err)
+	}
+	// A subsequent update must not be blocked by an orphaned applying record.
+	if _, err := BeginTransaction(target, backup, "desktop.bin"); err != nil {
+		t.Fatalf("subsequent BeginTransaction failed: %v", err)
+	}
+}
+
+func TestAbortUncommittedTransactionRollsBackWhenBackupExists(t *testing.T) {
+	stateDir := t.TempDir()
+	t.Setenv(desktopstate.StateDirEnv, stateDir)
+	desktopstate.ResetCacheForTest()
+
+	target := filepath.Join(t.TempDir(), "desktop")
+	backup := target + ".old"
+	if err := os.WriteFile(target, []byte("partial"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := BeginTransaction(target, backup, "desktop.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(backup, []byte("original"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := abortUncommittedTransaction(tx.ID); err != nil {
+		t.Fatalf("abortUncommittedTransaction with backup: %v", err)
+	}
+	got, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "original" {
+		t.Fatalf("restored content = %q, want original", got)
+	}
+	stored, err := LoadTransaction()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.Phase != TransactionRolledBack {
+		t.Fatalf("transaction phase = %q, want %q", stored.Phase, TransactionRolledBack)
+	}
+}
+
+func TestRollbackTransactionForIdentityRestoresReplacedTarget(t *testing.T) {
+	stateDir := t.TempDir()
+	t.Setenv(desktopstate.StateDirEnv, stateDir)
+	desktopstate.ResetCacheForTest()
+
+	dir := t.TempDir()
+	target := filepath.Join(dir, "desktop")
+	backup := target + ".old"
+	if err := os.WriteFile(target, []byte("old"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	identity := updateIdentity{Executable: target, Target: target, Backup: backup}
+	if _, err := beginTransaction(identity.Target, identity.Backup, identity.Executable, "desktop.bin"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(target, backup); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(target, []byte("new"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := UpdateTransactionPhase(TransactionReplaced); err != nil {
+		t.Fatal(err)
+	}
+	if err := rollbackTransactionForIdentity(identity); err != nil {
+		t.Fatalf("rollbackTransactionForIdentity: %v", err)
+	}
+	got, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "old" {
+		t.Fatalf("restored target = %q, want old", got)
 	}
 }
