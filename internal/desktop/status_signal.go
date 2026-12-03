@@ -13,6 +13,18 @@ const statusEmitDebounce = 16 * time.Millisecond
 // emitStatusChanged is the notify half of notify-pull. It never serializes
 // Status/logs through eval; the frontend pulls Status() after the signal.
 func (d *Service) emitStatusChanged() {
+	if d.prestartAutoOpen.Load() && !d.closing.Load() {
+		switch d.Status().State {
+		case "running":
+			if d.prestartAutoOpen.CompareAndSwap(true, false) {
+				go func() {
+					_ = d.OpenDSH()
+				}()
+			}
+		case "failed", "stopped":
+			d.prestartAutoOpen.Store(false)
+		}
+	}
 	d.statusEmitMu.Lock()
 	defer d.statusEmitMu.Unlock()
 	if d.closing.Load() {

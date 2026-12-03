@@ -719,6 +719,13 @@ export function installLegacyInternalUpdateCompat(ctx) {
 }
 
 export function apply(ctx) {
+  // Node.js 在进程初始化时已将 NODE_COMPILE_CACHE 固定到运行时内部；
+  // 清除桌面端代管环境变量，防止 bash 工具 / MCP 子进程继承并把无关脚本写入桌面编译缓存目录。
+  if (process.env.DSH_DESKTOP_MANAGED_COMPILE_CACHE === "1") {
+    delete process.env.NODE_COMPILE_CACHE;
+    delete process.env.DSH_DESKTOP_MANAGED_COMPILE_CACHE;
+  }
+
   if (typeof ctx.effect === "function") {
     ctx.effect(
       () => installLegacyInternalUpdateCompat(ctx),
@@ -743,25 +750,17 @@ export function apply(ctx) {
     }, "desktop-webview-boot:disable-loopback-gzip");
   }
 
-  // 启动就绪后在空闲刻预热 clientModules combo Buffer 并刷新 V8 字节码编译缓存落盘。
+  // 启动稳定后再在后台空闲期清理上一代模块缓存并刷新 V8 字节码编译缓存落盘：
+  // 1) 不在 +20ms 启动关键路径同步调用 scripts.values()（会触发无用的 source map 构建）
+  //    或同步 flushCompileCache()（实测阻塞主线程 ~700ms）；
+  // 2) 不设置 --optimize-for-size 或强制同步 gc()，避免首屏交互期 STW 停顿及 JIT 降级。
   if (typeof ctx.effect === "function") {
     ctx.effect(() => {
-      const timer = setTimeout(() => {
+      const idleMaintenanceTimer = setTimeout(() => {
         try {
           const cm = typeof ctx.get === "function" ? ctx.get("clientModules") : ctx.clientModules;
-          const scripts = typeof cm?.scripts === "function" ? cm.scripts() : null;
-          if (scripts && typeof scripts.values === "function") {
-            for (const build of scripts.values()) {
-              if (typeof build === "function") build();
-            }
-          }
-          const batchResponses = cm?.batchResponses;
-          if (batchResponses && typeof batchResponses.entries === "function") {
-            for (const [url, entry] of batchResponses.entries()) {
-              if (typeof url === "string" && !url.endsWith(".map") && typeof entry?.body === "function") {
-                Promise.resolve(entry.body()).catch(() => {});
-              }
-            }
+          if (cm?.previousBatchResponses && typeof cm.previousBatchResponses.clear === "function") {
+            cm.previousBatchResponses.clear();
           }
         } catch {
           // 忽略不同 DSH 版本的内部结构差异
@@ -773,34 +772,11 @@ export function apply(ctx) {
             }
           })
           .catch(() => {});
-      }, 20);
-      if (typeof timer?.unref === "function") timer.unref();
-
-      // 开启 V8 尺寸优先策略并在首屏加载稳定后清理上一代模块缓存、执行一次紧凑型 GC，压降 dsh web 常驻老生代堆。
-      const gcTimer = setTimeout(() => {
-        try {
-          const cm = typeof ctx.get === "function" ? ctx.get("clientModules") : ctx.clientModules;
-          if (cm?.previousBatchResponses && typeof cm.previousBatchResponses.clear === "function") {
-            cm.previousBatchResponses.clear();
-          }
-        } catch {}
-        Promise.all([import("node:v8"), import("node:vm")])
-          .then(([v8Mod, vmMod]) => {
-            if (typeof v8Mod?.setFlagsFromString === "function") {
-              v8Mod.setFlagsFromString("--optimize-for-size --expose-gc");
-            }
-            if (typeof vmMod?.runInNewContext === "function") {
-              const gc = vmMod.runInNewContext("gc");
-              if (typeof gc === "function") gc();
-            }
-          })
-          .catch(() => {});
-      }, 6000);
-      if (typeof gcTimer?.unref === "function") gcTimer.unref();
+      }, 30000);
+      if (typeof idleMaintenanceTimer?.unref === "function") idleMaintenanceTimer.unref();
 
       return () => {
-        clearTimeout(timer);
-        clearTimeout(gcTimer);
+        clearTimeout(idleMaintenanceTimer);
       };
     }, "desktop-webview-boot:warm-caches");
   }

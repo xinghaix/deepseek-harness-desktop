@@ -9,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"runtime/debug"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -72,18 +71,12 @@ type Service struct {
 	memoryReliefMu         sync.Mutex
 	lastMemoryCachePurgeAt time.Time
 	healthyOnce              sync.Once
+	prestartAutoOpen         atomic.Bool
 }
 
 func New(icon []byte) *Service {
 	ctx, cancel := context.WithCancel(context.Background())
-	var idleIcon []byte
-	if len(icon) > 0 {
-		if scaled, err := trayIconIdleCanvas(icon); err == nil && len(scaled) > 0 {
-			idleIcon = scaled
-			icon = scaled
-		}
-	}
-	s := &Service{Manager: dsh.New(), updater: update.New(), stopAuto: cancel, icon: icon, trayIconIdle: idleIcon}
+	s := &Service{Manager: dsh.New(), updater: update.New(), stopAuto: cancel, icon: icon}
 	s.prefs.load()
 	if ws, err := desktopstate.LoadWindowState(); err == nil && ws != nil {
 		s.cachedWindowState = ws
@@ -110,7 +103,8 @@ func (d *Service) MarkUpdateHealthyOnce() {
 }
 
 // PrestartPersistedLaunch 在桌面进程初始化阶段异步预启动上次已验证成功的 DSH 配置，
-// 使 dsh web 子进程启动与管理页 WebView 自身加载并行执行；就绪后直接打开 Chat 并回收启动配置窗。
+// 使 dsh web 子进程启动与管理页 WebView 自身加载并行执行；待 dsh web 就绪后由 Go 侧状态监听直接打开 Chat，
+// 避免绕经管理页 WebView 的多轮 IPC 往返。
 func (d *Service) PrestartPersistedLaunch() {
 	persisted, err := d.PersistedLaunch()
 	if err != nil || !persisted.Present || !persisted.LastStartSucceeded {
@@ -121,8 +115,13 @@ func (d *Service) PrestartPersistedLaunch() {
 	}
 	opts := persisted.Options
 	opts.Port = 0
+	d.prestartAutoOpen.Store(true)
 	go func() {
-		if err := d.Start(opts); err == nil {
+		if err := d.Start(opts); err != nil {
+			d.prestartAutoOpen.Store(false)
+			return
+		}
+		if d.Status().State == "running" && d.prestartAutoOpen.CompareAndSwap(true, false) {
 			_ = d.OpenDSH()
 		}
 	}()
@@ -311,6 +310,7 @@ func (d *Service) PresentRecoverySettings() error {
 
 // OpenManagement 把配置作为 Chat 上的模态打开，不隐藏 Chat。
 func (d *Service) OpenManagement() error {
+	d.prestartAutoOpen.Store(false)
 	app, err := desktopApp()
 	if err != nil {
 		return err
@@ -356,9 +356,6 @@ func closeConfigOrSetupWindow(window application.Window) {
 	}
 	teardownClosedWindowWebView(window)
 	window.Close()
-	time.AfterFunc(500*time.Millisecond, func() {
-		debug.FreeOSMemory()
-	})
 }
 
 func presentConfigModal(chat, config application.Window, reused ...bool) {
@@ -613,23 +610,21 @@ const (
 )
 
 func (d *Service) monitorChatWindowGeometry(window application.Window) {
-	ticker := time.NewTicker(2 * time.Second)
+	// 窗口移动/缩放/聚焦已通过原生事件 + 200ms 防抖实时落盘；
+	// 此处仅保留 30 秒低频巡检用于后台内存释压与几何兜底，避免每 2 秒同步抢占 AppKit 主线程。
+	ticker := time.NewTicker(30 * time.Second)
 	defer ticker.Stop()
 
 	wid := window.ID()
-	ticks := 0
 	for {
 		<-ticker.C
-		ticks++
 		d.windowMu.Lock()
 		hooked := d.chatHookedID == wid
 		d.windowMu.Unlock()
 		if !hooked || window == nil || d.closing.Load() {
 			return
 		}
-		if ticks%15 == 0 {
-			d.maybeRelieveChatWebViewMemory(window)
-		}
+		d.maybeRelieveChatWebViewMemory(window)
 		if !d.prefs.getRememberWindowSize() {
 			continue
 		}

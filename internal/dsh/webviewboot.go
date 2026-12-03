@@ -1,11 +1,13 @@
 package dsh
 
 import (
+	"bytes"
 	"deepseek-harness-desktop/internal/i18n"
 	"embed"
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 )
 
@@ -13,6 +15,22 @@ const webviewBootDirName = "webview-boot"
 
 //go:embed webviewboot/cordis.patch.yml webviewboot/index.js webviewboot/package.json
 var webviewBootFiles embed.FS
+
+// writeOverlayFileIfChanged 仅在目标文件不存在或内容不一致时才覆写，
+// 避免每次冷启动都刷新 overlay 文件的 mtime，破坏 Node 编译缓存与客户端模块哈希复用。
+func writeOverlayFileIfChanged(path string, data []byte, perm os.FileMode) error {
+	if existing, err := os.ReadFile(path); err == nil && bytes.Equal(existing, data) {
+		if runtime.GOOS != "windows" {
+			if info, statErr := os.Stat(path); statErr == nil && info.Mode().Perm() != perm {
+				if err := os.Chmod(path, perm); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	return os.WriteFile(path, data, perm)
+}
 
 func writeWebviewBootOverlay(desktopDir string) (string, error) {
 	dir := filepath.Join(desktopDir, webviewBootDirName)
@@ -25,7 +43,7 @@ func writeWebviewBootOverlay(desktopDir string) (string, error) {
 			return "", fmt.Errorf("%s: %w", i18n.TActive("err.webviewboot_read", name), err)
 		}
 		path := filepath.Join(dir, name)
-		if err := os.WriteFile(path, data, 0o600); err != nil {
+		if err := writeOverlayFileIfChanged(path, data, 0o600); err != nil {
 			return "", fmt.Errorf("%s: %w", i18n.TActive("err.webviewboot_write", name), err)
 		}
 	}

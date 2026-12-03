@@ -150,6 +150,7 @@ func (d *Service) applyTrayAppearanceLocked(force bool, running bool) {
 	if len(d.trayIconIdle) == 0 {
 		if idle, err := trayIconIdleCanvas(d.icon); err == nil && len(idle) > 0 {
 			d.trayIconIdle = idle
+			d.icon = idle
 		} else {
 			d.trayIconIdle = d.icon
 		}

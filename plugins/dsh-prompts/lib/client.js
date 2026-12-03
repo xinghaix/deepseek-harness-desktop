@@ -2534,16 +2534,31 @@ return module.exports; })();
       if (typeof document === "undefined" || typeof MutationObserver === "undefined") {
         return () => {};
       }
+      const hasSettingsNav = () => {
+        const hasAppRoot = typeof document.getElementById === "function" && Boolean(document.getElementById("root"));
+        if (!hasAppRoot) return true;
+        return typeof document.querySelector === "function"
+          && Boolean(document.querySelector("[data-shortcut-modal='settings'], [role='dialog'] nav, nav"));
+      };
       let scheduled = false;
       const paint = () => {
         scheduled = false;
+        if (typeof document.querySelector === "function" && document.querySelector("svg.dshPromptsNavIcon")) {
+          return;
+        }
+        if (!hasSettingsNav()) return;
         const accepted = new Set(
           [
             ...(typeof getLabels === "function" ? getLabels() : []),
             ...Object.values(locales).map((dict) => dict?.navTitle).filter(Boolean),
           ].map((s) => String(s).trim())
         );
-        const candidates = document.querySelectorAll("button, [role='button'], span, div");
+        const hasAppRoot = typeof document.getElementById === "function" && Boolean(document.getElementById("root"));
+        const candidates = document.querySelectorAll(
+          hasAppRoot
+            ? "[data-shortcut-modal='settings'] button, [role='dialog'] nav button, nav button"
+            : "button, [role='button'], span, div"
+        );
         for (const el of candidates) {
           if (el.children && el.children.length > 4) continue;
           const txt = (el.textContent || "").trim();
@@ -2557,8 +2572,27 @@ return module.exports; })();
         }
       };
       paint();
-      const schedule = () => {
+      const schedule = (records) => {
         if (scheduled) return;
+        if (typeof document.querySelector === "function" && document.querySelector("svg.dshPromptsNavIcon")) {
+          return;
+        }
+        if (!hasSettingsNav()) return;
+        if (Array.isArray(records) && records.length > 0) {
+          let hasElement = false;
+          for (const record of records) {
+            if (record?.addedNodes?.length) {
+              for (const node of record.addedNodes) {
+                if (node && node.nodeType === 1) {
+                  hasElement = true;
+                  break;
+                }
+              }
+            }
+            if (hasElement) break;
+          }
+          if (!hasElement) return;
+        }
         scheduled = true;
         if (typeof queueMicrotask === "function") queueMicrotask(paint);
         else paint();

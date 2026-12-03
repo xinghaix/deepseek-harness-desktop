@@ -414,12 +414,16 @@ export class Connections {
   }
 
   async initialize() {
-    // 先恢复已完成的自有连接记录，避免正常 MCP 工具注册被慢速的旧包卸载阻塞。
+    // 并发恢复已完成的自有连接记录，避免多台 MCP 服务器串行启动（每台最长 15s）拉长冷启动工具就绪时间。
     const restored = new Set();
+    const initialRecords = [];
     for (const record of this.records()) {
       if (record.legacy?.pending) continue;
       restored.add(record.id);
-      await this.restore(record);
+      initialRecords.push(record);
+    }
+    if (initialRecords.length > 0) {
+      await Promise.allSettled(initialRecords.map((record) => this.restore(record)));
     }
     const [bundles, plugins] = await Promise.all([this.ctx.pluginManager.listBundles(), this.ctx.pluginManager.listPlugins()]);
     const legacy = bundles.filter((bundle) => bundle.installed && bundle.name.startsWith("@local/dsh-mcp-"));

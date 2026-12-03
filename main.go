@@ -92,6 +92,9 @@ func main() {
 		},
 	})
 
+	// 优先异步拉起上次验证成功的 dsh web，与宿主菜单、启动窗、托盘初始化完全并行。
+	service.PrestartPersistedLaunch()
+
 	// 桌面动作放进各平台宿主菜单（macOS 应用菜单 / Windows·Linux「文件」），
 	// 不再单独挂「设置」。Edit role 仍负责把焦点 WebView 接到系统剪贴板快捷键。
 	app.Menu.SetApplicationMenu(desktop.ApplicationMenu(app, service))
@@ -101,7 +104,6 @@ func main() {
 
 	management := app.Window.NewWithOptions(desktop.ManagementWindowOptions("/"))
 	service.StartTrayIfEnabled()
-	service.PrestartPersistedLaunch()
 	desktop.TuneNativeWebView(management)
 	if management != nil {
 		management.RegisterHook(events.Common.WindowRuntimeReady, func(*application.WindowEvent) {

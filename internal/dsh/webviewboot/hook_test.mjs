@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import {
+  apply as applyWebviewBoot,
   authCookieNameForHost,
   collectStaleAuthCookies,
   createLoopbackWebViewMiddleware,
@@ -301,6 +302,56 @@ assert.equal(globalThis.__loaded, "from-eval");
   assert.equal(hooks.length, 0);
 
   cleanupCompat();
+}
+
+// 验证 apply() 会清除桌面代管的 NODE_COMPILE_CACHE 防止子进程污染，且不在 20ms/6000ms 注入短延迟阻塞定时器
+{
+  const prevCache = process.env.NODE_COMPILE_CACHE;
+  const prevManaged = process.env.DSH_DESKTOP_MANAGED_COMPILE_CACHE;
+  const scheduledDelays = [];
+  const origSetTimeout = globalThis.setTimeout;
+  const origClearTimeout = globalThis.clearTimeout;
+  const disposers = [];
+  globalThis.setTimeout = (fn, delay) => {
+    scheduledDelays.push(delay);
+    return { __fakeTimer: true, unref() {} };
+  };
+  globalThis.clearTimeout = () => {};
+  try {
+    process.env.NODE_COMPILE_CACHE = "/tmp/desktop-managed-cache";
+    process.env.DSH_DESKTOP_MANAGED_COMPILE_CACHE = "1";
+    applyWebviewBoot({
+      webServer: { tapIndex() {}, gzip: null },
+      on() {},
+      effect(fn) {
+        const d = fn();
+        if (typeof d === "function") disposers.push(d);
+      },
+    });
+    assert.equal(process.env.NODE_COMPILE_CACHE, undefined, "desktop-managed NODE_COMPILE_CACHE must be scrubbed from child env");
+    assert.equal(process.env.DSH_DESKTOP_MANAGED_COMPILE_CACHE, undefined, "marker env must be scrubbed");
+    assert.ok(scheduledDelays.every((ms) => ms >= 15000), `expected only deferred idle timers, got ${JSON.stringify(scheduledDelays)}`);
+
+    // 用户自定义 NODE_COMPILE_CACHE（无代管标记）不得被清除
+    process.env.NODE_COMPILE_CACHE = "/tmp/user-custom-cache";
+    applyWebviewBoot({
+      webServer: { tapIndex() {}, gzip: null },
+      on() {},
+      effect(fn) {
+        const d = fn();
+        if (typeof d === "function") disposers.push(d);
+      },
+    });
+    assert.equal(process.env.NODE_COMPILE_CACHE, "/tmp/user-custom-cache", "user-configured NODE_COMPILE_CACHE must be preserved");
+  } finally {
+    for (const d of disposers) d();
+    globalThis.setTimeout = origSetTimeout;
+    globalThis.clearTimeout = origClearTimeout;
+    if (prevCache === undefined) delete process.env.NODE_COMPILE_CACHE;
+    else process.env.NODE_COMPILE_CACHE = prevCache;
+    if (prevManaged === undefined) delete process.env.DSH_DESKTOP_MANAGED_COMPILE_CACHE;
+    else process.env.DSH_DESKTOP_MANAGED_COMPILE_CACHE = prevManaged;
+  }
 }
 
 console.log("webview boot hook order ok");

@@ -112,7 +112,7 @@ const client = registration.factory((name) => {
 const flushMicrotasks = async () => {
   for (let i = 0; i < 4; i += 1) await Promise.resolve();
 };
-const nextClaimTimer = () => timers.findIndex((timer) => !timer.cancelled && timer.delay >= 500);
+const nextClaimTimer = () => timers.findIndex((timer) => !timer.cancelled && timer.delay >= 500 && timer.delay !== 3500 && timer.delay !== 600);
 
 let snapshot = {
   byId: { "session-queued": { id: "session-queued", running: false } },
@@ -383,14 +383,14 @@ window.__DSH_DESKTOP_OPEN_SESSION__("session-other");
 assert.deepEqual(opened.slice(openedBeforeFn), ["session-other"], "window open function must navigate");
 
 listListener();
-const warmIndex = timers.findIndex((timer) => !timer.cancelled && timer.delay === 400);
+const warmIndex = timers.findIndex((timer) => !timer.cancelled && timer.delay === 3500);
 assert.notEqual(warmIndex, -1, "tray history warm timer missing");
 await timers.splice(warmIndex, 1)[0].fn();
 assert.ok(warmed.includes("session-now"), "idle warm must open history of other tray sessions");
 
 const drainWarmChunks = async () => {
   for (;;) {
-    const i = timers.findIndex((timer) => !timer.cancelled && timer.delay === 0);
+    const i = timers.findIndex((timer) => !timer.cancelled && timer.delay === 600);
     if (i === -1) break;
     await timers.splice(i, 1)[0].fn();
   }
@@ -404,9 +404,11 @@ byId["warm-blank"] = { id: "warm-blank", blank: true, updatedAt: 999 };
 byId["warm-current"] = { id: "warm-current", running: false, updatedAt: 1000 };
 snapshot = { byId, ids: Object.keys(byId), current: "warm-current" };
 listListener();
-const capWarmIndex = timers.findIndex((timer) => !timer.cancelled && timer.delay === 400);
+const capWarmIndex = timers.findIndex((timer) => !timer.cancelled && timer.delay === 3500);
 assert.notEqual(capWarmIndex, -1, "recency warm timer missing");
 await timers.splice(capWarmIndex, 1)[0].fn();
+// 首次预热只处理 1 个会话，其余按 600ms 错峰，避免冷启动瞬间并发轰炸
+assert.equal(warmed.filter((id) => id.startsWith("warm-")).length, 1, "warm chunk must stagger 1 session at a time");
 await drainWarmChunks();
 const newlyWarmed = [...new Set(warmed.filter((id) => id.startsWith("warm-")))];
 assert.equal(newlyWarmed.length, 5, "must warm traySessionLimit (default 5) most recent sessions");
@@ -420,7 +422,7 @@ assert.ok(!newlyWarmed.includes("warm-blank"), "blank session must not be warmed
 // 重复的 sessions.list 刷新不应重复对同一会话调用 session.open() 预热
 const warmedCountBeforeRepeat = warmed.length;
 listListener();
-const repeatWarmIndex = timers.findIndex((timer) => !timer.cancelled && timer.delay === 400);
+const repeatWarmIndex = timers.findIndex((timer) => !timer.cancelled && timer.delay === 3500);
 assert.notEqual(repeatWarmIndex, -1, "repeat warm timer missing");
 await timers.splice(repeatWarmIndex, 1)[0].fn();
 await drainWarmChunks();

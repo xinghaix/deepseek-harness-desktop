@@ -431,6 +431,7 @@ func cliEnv(home, executable string) []string {
 	// 降低每次冷启动的模块编译耗时；若用户已显式配置 NODE_COMPILE_CACHE 则保留原值。
 	if strings.TrimSpace(home) != "" && strings.TrimSpace(envValue(env, "NODE_COMPILE_CACHE")) == "" {
 		env = withEnvValue(env, "NODE_COMPILE_CACHE", filepath.Join(desktopDataDirPath(home), "node-compile-cache"))
+		env = withEnvValue(env, "DSH_DESKTOP_MANAGED_COMPILE_CACHE", "1")
 	}
 	// DSH client-modules combo URLs grow with installed plugins; Node's default
 	// 16KiB max header size returns HTTP 431 once Cookie + Request-Line overflow.
@@ -810,6 +811,7 @@ func (d *Manager) start(o Options) error {
 		d.finishProcess(cmd, owner, processLock, done, cancel, err, cleanupErr)
 	}()
 	go d.awaitReady(ctx, cmd, output.urls, o.Port, versionReady)
+	go pruneStaleNodeCompileCache(filepath.Join(o.DesktopDir, "node-compile-cache"))
 	d.notifyStatusLocked()
 	return nil
 }

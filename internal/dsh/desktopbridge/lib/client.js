@@ -3634,6 +3634,10 @@
 						return;
 					}
 					const root = conversationScrollRoot();
+					if (!root && !state.source) {
+						observeLayout();
+						return;
+					}
 					syncHistoryBinding();
 					const historyTargetInfo = state.awaitingSessionSync ? null : syncOfficialHistoryPreview();
 					const historyTarget = historyTargetInfo?.entry || null;
@@ -3661,9 +3665,7 @@
 						? historyBoundaryFallback(root)
 						: null;
 					const rawCandidate = historySource || stickyCandidate || boundarySource;
-					const topEdge = root && typeof root.getBoundingClientRect === "function"
-						? Number(root.getBoundingClientRect().top) || 0
-						: 0;
+					const topEdge = boundaryTop;
 					// Mutual exclusion: if candidate is a loaded DOM prompt in the chat, it must only
 					// appear as a sticky overlay when it has scrolled past the top of the viewport.
 					// When the prompt bubble is still in the chat view, the overlay must yield.
@@ -3742,7 +3744,7 @@
 					for (const record of records || []) {
 						const target = record && record.target;
 						if (!target || (state.host && (target === state.host || (state.host.contains && state.host.contains(target))))) continue;
-						if (typeof target.closest === "function" && target.closest("[data-shortcut-modal]")) continue;
+						if (typeof target.closest === "function" && target.closest("[data-shortcut-modal], [data-slot='sidebar']")) continue;
 						// Prompt previews are assembled in detached subtrees before the host is mounted.
 						// Browser MutationObserver delivery is asynchronous, but the replay harness and some
 						// WebView shims can invoke callbacks during appendChild; do not schedule a re-entrant
@@ -4778,25 +4780,48 @@
 				}
 				return painted;
 			};
+			let scheduled = false;
 			const paint = () => {
+				scheduled = false;
 				if (typeof document.querySelector === "function" && document.querySelector("svg.dshDesktopBridgeNavIcon")) {
 					return;
 				}
+				const hasAppRoot = typeof document.getElementById === "function" && Boolean(document.getElementById("root"));
+				const settingsContainer = typeof document.querySelector === "function"
+					? document.querySelector("[data-shortcut-modal='settings'], [role='dialog'] nav, nav")
+					: null;
+				// 真实页面中设置弹窗未打开时，直接跳过全文档 DOM 扫描，避免冷启动及对话流期间的高频全树查询。
+				if (hasAppRoot && !settingsContainer) return;
 				const accepted = desktopNavLabels();
-				const buttons = document.querySelectorAll("nav button, [data-shortcut-modal='settings'] button, button, [role='button']");
+				const buttons = document.querySelectorAll(
+					hasAppRoot
+						? "[data-shortcut-modal='settings'] button, [role='dialog'] nav button, nav button"
+						: "nav button, [data-shortcut-modal='settings'] button, button, [role='button']"
+				);
 				if (paintCandidates(buttons, accepted)) return;
-				// 仅在小型合成测试 DOM（不含大量会话 div/span）中回退扫描 div, span，
-				// 避免在真实长会话页面对成千上万个节点逐个读取 textContent。
-				const fallback = document.querySelectorAll("div, span");
-				if (fallback && fallback.length <= 240) {
-					paintCandidates(fallback, accepted);
+				if (!hasAppRoot) {
+					const fallback = document.querySelectorAll("div, span");
+					if (fallback && fallback.length <= 240) {
+						paintCandidates(fallback, accepted);
+					}
 				}
+			};
+			const schedulePaint = () => {
+				if (scheduled) return;
+				scheduled = true;
+				if (typeof queueMicrotask === "function") queueMicrotask(paint);
+				else paint();
 			};
 			paint();
 			const obs = new MutationObserver((records) => {
-				// The prompt mirror is mounted under body and can create many child nodes while it
-				// paints. None of those mutations can change the desktop settings row, and ignoring them
-				// avoids needless repaint/replacement churn (especially in synchronous WebView shims).
+				if (typeof document.querySelector === "function" && document.querySelector("svg.dshDesktopBridgeNavIcon")) {
+					return;
+				}
+				if (typeof document.getElementById === "function" && document.getElementById("root")) {
+					if (typeof document.querySelector === "function" && !document.querySelector("[data-shortcut-modal='settings'], [role='dialog'] nav, nav")) {
+						return;
+					}
+				}
 				const isConnected = (node) => {
 					if (!node) return false;
 					if (node === document.documentElement || node === document.body) return true;
@@ -4807,6 +4832,7 @@
 					return false;
 				};
 				const relevant = (records || []).some((record) => {
+					if (record?.addedNodes && record.addedNodes.length === 0 && record?.removedNodes && record.removedNodes.length === 0) return false;
 					const target = record?.target;
 					if (!isConnected(target)) return false;
 					if (target === document.body) {
@@ -4821,7 +4847,7 @@
 					}
 					return !(target.hasAttribute?.(PROMPT_OVERLAY_ATTR) || target.closest?.("[" + PROMPT_OVERLAY_ATTR + "]"));
 				});
-				if (relevant) paint();
+				if (relevant) schedulePaint();
 			});
 			obs.observe(document.documentElement, { childList: true, subtree: true });
 			return () => obs.disconnect();
@@ -5732,12 +5758,44 @@
 			}
 		}
 		function makeArchivedDeleteButton(template, sessionId, row, ctx) { const button = template.cloneNode(true); button.removeAttribute("disabled"); button.setAttribute(ARCHIVED_DELETE_SESSION_ATTRIBUTE, ""); button.setAttribute("data-dsh-delete-archived-id", sessionId); const deleteLocale = localeCode === "zh-CN" ? "zh" : (DELETE_SESSION_MENU_LABELS[localeCode] ? localeCode : "en"); const deleteLabel = DELETE_SESSION_MENU_LABELS[deleteLocale] || DELETE_SESSION_MENU_LABELS.en; button.setAttribute("aria-label", deleteLabel); button.textContent = deleteLabel; button.addEventListener("click", (event) => { event.preventDefault(); event.stopPropagation(); void deleteArchivedSession(button, row, ctx); }); return button; }
+		function legacyArchivedSettingsScope() {
+			const hasAppRoot = typeof document.getElementById === "function" && Boolean(document.getElementById("root"));
+			const modal = typeof document.querySelector === "function"
+				? document.querySelector("[data-shortcut-modal='settings'], [role='dialog']")
+				: null;
+			if (hasAppRoot && !modal) return null;
+			return modal || document;
+		}
+		function hasRelevantArchivedMutation(records) {
+			if (!Array.isArray(records) || records.length === 0) return true;
+			for (const record of records) {
+				const target = record?.target;
+				if (target && typeof target.closest === "function" && target.closest("[data-dsh-desktop-prompt-overlay], [data-slot='sidebar'], [data-chat-flow-kind], [data-chat-turn]")) {
+					continue;
+				}
+				const added = record?.addedNodes;
+				if (added && added.length) {
+					for (const node of added) {
+						if (node && node.nodeType === 1) return true;
+					}
+				}
+				const removed = record?.removedNodes;
+				if (removed && removed.length) {
+					for (const node of removed) {
+						if (node && node.nodeType === 1) return true;
+					}
+				}
+			}
+			return false;
+		}
 		function installArchivedSessionDelete(ctx) {
 			if (typeof document === "undefined" || typeof document.addEventListener !== "function" || typeof window === "undefined" || typeof window.addEventListener !== "function" || !document.documentElement || typeof MutationObserver !== "function") return () => {};
 			let enabled = window[DELETE_SESSION_ACTIONS_GLOBAL] !== false; let scheduled = false;
 			const isFirstClassArchivedPage = (el) => !!el?.closest?.("[" + ARCHIVED_SESSIONS_PAGE_ATTRIBUTE + "]");
 			const decorate = () => {
-				const injected = document.querySelectorAll("[" + ARCHIVED_DELETE_SESSION_ATTRIBUTE + "]");
+				const scope = legacyArchivedSettingsScope();
+				if (!scope) return;
+				const injected = scope.querySelectorAll("[" + ARCHIVED_DELETE_SESSION_ATTRIBUTE + "]");
 				if (!enabled) {
 					for (const button of injected) {
 						if (isFirstClassArchivedPage(button)) continue;
@@ -5745,7 +5803,7 @@
 					}
 					return;
 				}
-				for (const row of document.querySelectorAll("li")) {
+				for (const row of scope.querySelectorAll("li")) {
 					if (isFirstClassArchivedPage(row)) continue;
 					if (row.querySelector("[" + ARCHIVED_DELETE_SESSION_ATTRIBUTE + "]")) continue;
 					const unarchive = archivedUnarchiveButton(row);
@@ -5757,7 +5815,7 @@
 				}
 			};
 			const schedule = () => { if (scheduled) return; scheduled = true; const run = () => { scheduled = false; decorate(); }; if (typeof queueMicrotask === "function") queueMicrotask(run); else if (typeof window.setTimeout === "function") window.setTimeout(run, 0); else setTimeout(run, 0); };
-			const onSettingChange = (event) => { enabled = event.detail !== false; schedule(); }; window.addEventListener(DELETE_SESSION_ACTIONS_EVENT, onSettingChange); const observer = new MutationObserver(schedule); observer.observe(document.documentElement, { childList: true, subtree: true }); schedule();
+			const onSettingChange = (event) => { enabled = event.detail !== false; schedule(); }; window.addEventListener(DELETE_SESSION_ACTIONS_EVENT, onSettingChange); const observer = new MutationObserver((records) => { if (!legacyArchivedSettingsScope()) return; if (!hasRelevantArchivedMutation(records)) return; schedule(); }); observer.observe(document.documentElement, { childList: true, subtree: true }); schedule();
 			return () => {
 				window.removeEventListener(DELETE_SESSION_ACTIONS_EVENT, onSettingChange);
 				observer.disconnect();
@@ -5786,9 +5844,10 @@
 		const ARCHIVED_BATCH_PROGRESS_CLOSE_ATTRIBUTE = "data-dsh-archived-batch-progress-close";
 		const ARCHIVED_BATCH_PROGRESS_DONE_ATTRIBUTE = "data-dsh-archived-batch-progress-done";
 
-		function archivedBatchRows() {
+		function archivedBatchRows(scope = legacyArchivedSettingsScope()) {
+			if (!scope) return [];
 			const rows = [];
-			for (const row of document.querySelectorAll("li")) {
+			for (const row of scope.querySelectorAll("li")) {
 				// First-class Archived Sessions page owns its own batch/select/delete UI.
 				if (row.closest?.("[" + ARCHIVED_SESSIONS_PAGE_ATTRIBUTE + "]")) continue;
 				if (!archivedUnarchiveButton(row)) continue;
@@ -5798,10 +5857,10 @@
 			}
 			return rows;
 		}
-		function archivedBatchList(precomputedRows) {
-			const rows = Array.isArray(precomputedRows) ? precomputedRows : archivedBatchRows();
-			if (!rows.length) return null;
-			for (const list of document.querySelectorAll("ul")) {
+		function archivedBatchList(precomputedRows, scope = legacyArchivedSettingsScope()) {
+			const rows = Array.isArray(precomputedRows) ? precomputedRows : archivedBatchRows(scope);
+			if (!rows.length || !scope) return null;
+			for (const list of scope.querySelectorAll("ul")) {
 				if (rows.some((entry) => entry.row.parentElement === list)) return list;
 			}
 			return null;
@@ -5972,15 +6031,17 @@
 				return checkbox;
 			};
 			const decorate = () => {
-				const allRows = archivedBatchRows();
-				const list = archivedBatchList(allRows);
+				const scope = legacyArchivedSettingsScope();
+				if (!scope) return;
+				const allRows = archivedBatchRows(scope);
+				const list = archivedBatchList(allRows, scope);
 				if (!list) {
 					// First-class Archived Sessions page owns its own React batch UI; never strip it.
-					for (const toolbar of document.querySelectorAll("[" + ARCHIVED_BATCH_ATTRIBUTE + "]")) {
+					for (const toolbar of scope.querySelectorAll("[" + ARCHIVED_BATCH_ATTRIBUTE + "]")) {
 						if (isFirstClassArchivedPage(toolbar)) continue;
 						toolbar.remove();
 					}
-					for (const checkbox of document.querySelectorAll("[" + ARCHIVED_BATCH_ROW_SELECT_ATTRIBUTE + "]")) {
+					for (const checkbox of scope.querySelectorAll("[" + ARCHIVED_BATCH_ROW_SELECT_ATTRIBUTE + "]")) {
 						if (isFirstClassArchivedPage(checkbox)) continue;
 						checkbox.remove();
 					}
@@ -5988,7 +6049,7 @@
 				}
 				const rows = allRows.filter((entry) => entry.row.parentElement === list);
 				knownOrder = rows.map((entry) => entry.id);
-				let toolbar = [...document.querySelectorAll("[" + ARCHIVED_BATCH_ATTRIBUTE + "]")].find((el) => !isFirstClassArchivedPage(el));
+				let toolbar = [...scope.querySelectorAll("[" + ARCHIVED_BATCH_ATTRIBUTE + "]")].find((el) => !isFirstClassArchivedPage(el));
 				if (!toolbar) toolbar = createToolbar();
 				if (toolbar.parentElement !== list.parentElement) list.before(toolbar);
 				for (const entry of rows) {
@@ -6069,7 +6130,11 @@
 			};
 			const onSettingChange = (event) => { deleteEnabled = event.detail !== false; schedule(); };
 			window.addEventListener(DELETE_SESSION_ACTIONS_EVENT, onSettingChange);
-			const observer = new MutationObserver(schedule);
+			const observer = new MutationObserver((records) => {
+				if (!legacyArchivedSettingsScope()) return;
+				if (!hasRelevantArchivedMutation(records)) return;
+				schedule();
+			});
 			observer.observe(document.documentElement, { childList: true, subtree: true });
 			schedule();
 			return () => {
@@ -9075,9 +9140,10 @@
 		const OPEN_SESSION_EVENT = "dsh-desktop-open-session";
 		const OPEN_SESSION_PENDING_GLOBAL = "__DSH_DESKTOP_OPEN_SESSION_PENDING__";
 		const OPEN_SESSION_FAST_GLOBAL = "__DSH_DESKTOP_OPEN_SESSION__";
-		const OPEN_SESSION_WARM_MS = 400;
+		const OPEN_SESSION_WARM_MS = 3500;
+		const OPEN_SESSION_WARM_STEP_MS = 600;
 		const OPEN_SESSION_WARM_LIMIT = 5;
-		const OPEN_SESSION_WARM_CHUNK = 5;
+		const OPEN_SESSION_WARM_CHUNK = 1;
 		const OPEN_SESSION_WARM_LIMIT_MAX = 20;
 		function apply(ctx) {
 			// Capture the connection first: prefs syncs below publish the language and may
@@ -9227,6 +9293,16 @@
 			};
 
 			registerDesktopNav();
+			ctx.slots.inject("settings.section.icon", () => ctx.slots.register({
+				name: "settings.section.icon", id: "deepseek-harness-desktop",
+			}, ({ size = 16 }) => jsxs("svg", {
+				width: size, height: size, viewBox: "0 0 16 16", fill: "none", "aria-hidden": true,
+				className: "dshDesktopBridgeNavIcon",
+				children: [
+					jsx("rect", { x: "1.25", y: "1.5", width: "13.5", height: "9.25", rx: "1.75", stroke: "currentColor", strokeWidth: 1.5 }),
+					jsx("path", { d: "M5 14.25h6M8 10.75v3.5", stroke: "currentColor", strokeWidth: 1.5, strokeLinecap: "round" }),
+				]
+			})));
 			let disposeNotificationNav;
 			const registerNotificationNav = () => {
 				disposeNotificationNav?.();
@@ -9598,7 +9674,7 @@
 					warmTimer = setTimeout(() => {
 						warmTimer = null;
 						pump();
-					}, 0);
+					}, OPEN_SESSION_WARM_STEP_MS);
 				};
 				pump();
 			};
@@ -9806,7 +9882,7 @@
 						checkAndReportActiveSession();
 						reportNotificationView();
 						flushNotification();
-					}, 1000);
+					}, 3000);
 				}
 				if (typeof ctx.effect === "function") {
 					ctx.effect(() => () => {
