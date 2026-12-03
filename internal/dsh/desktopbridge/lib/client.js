@@ -7784,6 +7784,9 @@
 			return true;
 		}
 
+		const REPORT_SESSIONS_SOFT_LIMIT = 48;
+		const REPORT_SESSIONS_VISIBLE_CAP = 32;
+
 		function sessionsFromSnapshot(listState, archivedSessionIds = []) {
 			const byId = listState && listState.byId;
 			if (!byId) return { sessions: [], clearErrors: [] };
@@ -7822,7 +7825,25 @@
 					origin: typeof s.origin === "string" ? s.origin : ""
 				});
 			}
-			return { sessions: out, clearErrors };
+			if (out.length <= REPORT_SESSIONS_SOFT_LIMIT) {
+				return { sessions: out, clearErrors };
+			}
+			// 会话总数较大（如 200+）时裁剪上报负载：保留全部运行中、出错及当前会话，
+			// 其余可见空闲会话按 updatedAt 取 Top N（高于托盘最大 20 条上限），避免每次全量序列化与传输。
+			const priority = [];
+			const idleVisible = [];
+			for (const row of out) {
+				if (row.running || row.error || (current && row.id === current)) {
+					priority.push(row);
+				} else if (!row.blank && !row.archived && row.origin !== "subagent") {
+					idleVisible.push(row);
+				}
+			}
+			idleVisible.sort((a, b) => (b.updatedAt - a.updatedAt) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+			return {
+				sessions: priority.concat(idleVisible.slice(0, REPORT_SESSIONS_VISIBLE_CAP)),
+				clearErrors,
+			};
 		}
 
 		function anySessionRunning(listState) {
@@ -9408,12 +9429,43 @@
 				void callDesktopRPC(ctx.connection, "reportChatBusy", { busy }).catch(() => {});
 			};
 			let lastSessionsKey = null;
+			let sessionsPushQueued = false;
+			let sessionsPushDisposed = false;
 			const pushSessions = (payload) => {
 				const key = JSON.stringify(payload);
 				if (lastSessionsKey === key) return;
 				lastSessionsKey = key;
 				void callDesktopRPC(ctx.connection, "reportSessions", payload).catch(() => {});
 			};
+			const flushQueuedSessionsPush = () => {
+				sessionsPushQueued = false;
+				if (sessionsPushDisposed) return;
+				try {
+					const snap = typeof ctx.sessions?.list?.getSnapshot === "function"
+						? ctx.sessions.list.getSnapshot()
+						: null;
+					const current = resolveCurrentSessionId();
+					const isCurrentValid = isSessionValidForRestore(current);
+					const sessionData = sessionsFromSnapshot(snap, archivedSessionIds());
+					pushSessions({
+						sessions: sessionData.sessions,
+						clearErrors: sessionData.clearErrors,
+						currentSessionId: isCurrentValid ? current : ""
+					});
+				} catch (_) { /* keep last */ }
+			};
+			const scheduleSessionsPush = () => {
+				if (sessionsPushQueued || sessionsPushDisposed) return;
+				sessionsPushQueued = true;
+				if (typeof queueMicrotask === "function") {
+					queueMicrotask(flushQueuedSessionsPush);
+				} else {
+					Promise.resolve().then(flushQueuedSessionsPush);
+				}
+			};
+			if (typeof ctx.effect === "function") {
+				ctx.effect(() => () => { sessionsPushDisposed = true; });
+			}
 			const archivedSessionIds = () => {
 				try {
 					const workspaces = typeof ctx.get === "function" ? ctx.get("workspaces") : ctx.workspaces;
@@ -9788,16 +9840,9 @@
 					const snap = typeof ctx.sessions?.list?.getSnapshot === "function"
 						? ctx.sessions.list.getSnapshot()
 						: null;
-					const current = resolveCurrentSessionId();
-					const isCurrentValid = isSessionValidForRestore(current);
 
 					pushBusy(anySessionRunning(snap));
-					const sessionData = sessionsFromSnapshot(snap, archivedSessionIds());
-					pushSessions({
-						sessions: sessionData.sessions,
-						clearErrors: sessionData.clearErrors,
-						currentSessionId: isCurrentValid ? current : ""
-					});
+					scheduleSessionsPush();
 					checkAndReportActiveSession();
 					flushPendingOpenSession();
 					flushNotification();

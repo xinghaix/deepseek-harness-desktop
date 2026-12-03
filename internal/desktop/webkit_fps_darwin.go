@@ -474,7 +474,7 @@ void dshApplyWindowBackground(void *nsWindow, int r, int g, int b) {
 		return;
 	}
 	if (![NSThread isMainThread]) {
-		dispatch_async(dispatch_get_main_queue(), ^{
+		dispatch_sync(dispatch_get_main_queue(), ^{
 			dshApplyWindowBackgroundColorToWindow((NSWindow *)nsWindow, r, g, b);
 		});
 		return;
@@ -573,25 +573,32 @@ void dshTeardownWindowWebView(void *nsWindow) {
 		dshTeardownWindowWebViewOnMain((NSWindow *)nsWindow);
 		return;
 	}
-	dispatch_async(dispatch_get_main_queue(), ^{
+	dispatch_sync(dispatch_get_main_queue(), ^{
 		dshTeardownWindowWebViewOnMain((NSWindow *)nsWindow);
+	});
+}
+
+void dshRefreshTrackedWebContentPid(void *nsWindow) {
+	if (nsWindow == NULL) {
+		return;
+	}
+	if ([NSThread isMainThread]) {
+		NSWindow *window = (NSWindow *)nsWindow;
+		dshExtractWebViewProcessID(dshFindWebViewInView([window contentView]));
+		return;
+	}
+	dispatch_sync(dispatch_get_main_queue(), ^{
+		NSWindow *window = (NSWindow *)nsWindow;
+		dshExtractWebViewProcessID(dshFindWebViewInView([window contentView]));
 	});
 }
 
 // 查询目标窗口（及当前进程）关联的 com.apple.WebKit.WebContent 进程物理内存占用（ri_phys_footprint，字节）。
 // macOS 下 WebContent 为 launchd 托管的 XPC 进程（PPID=1），通过 -[WKWebView _webProcessIdentifier]
-// 获取真实 PID 后调用 proc_pid_rusage 读取，无需阻塞 UI 主线程。
+// 获取真实 PID 后调用 proc_pid_rusage 读取；窗口 PID 刷新由 Go 侧经 Wails 主线程队列安全异步触发。
 unsigned long long dshMaxWebContentPhysFootprint(void *nsWindow) {
 	if (nsWindow != NULL) {
-		if ([NSThread isMainThread]) {
-			NSWindow *window = (NSWindow *)nsWindow;
-			dshExtractWebViewProcessID(dshFindWebViewInView([window contentView]));
-		} else {
-			dispatch_async(dispatch_get_main_queue(), ^{
-				NSWindow *window = (NSWindow *)nsWindow;
-				dshExtractWebViewProcessID(dshFindWebViewInView([window contentView]));
-			});
-		}
+		dshRefreshTrackedWebContentPid(nsWindow);
 	}
 	unsigned long long maxFootprint = 0;
 	pid_t trackedPid = atomic_load_explicit(&dshTrackedWebContentPid, memory_order_relaxed);
@@ -661,37 +668,61 @@ import (
 	"github.com/wailsapp/wails/v3/pkg/application"
 )
 
+// runWithNativeWindowSync 在 Wails 主 RunLoop 上同步校验 window.NativeWindow() 并执行 fn。
+// 与 Wails 的 markAsDestroyed / [NSWindow close] 共享同一主线程队列（CFRunLoopPerformBlock），
+// 确保不会出现“后台拿到裸 NSWindow* 后异步执行时窗口已被释放”的 Use-After-Free。
+func runWithNativeWindowSync(window application.Window, fn func(unsafe.Pointer)) {
+	if window == nil || window.NativeWindow() == nil {
+		return
+	}
+	if application.Get() != nil {
+		application.InvokeSync(func() {
+			if ptr := window.NativeWindow(); ptr != nil {
+				fn(ptr)
+			}
+		})
+		return
+	}
+	if ptr := window.NativeWindow(); ptr != nil {
+		fn(ptr)
+	}
+}
+
+// runWithNativeWindowAsync 在 Wails 主 RunLoop 上异步校验 window.NativeWindow() 并执行 fn，
+// 保持调用方非阻塞，同时避免向 GCD 主队列投递未 retain 的裸 NSWindow 指针。
+func runWithNativeWindowAsync(window application.Window, fn func(unsafe.Pointer)) {
+	if window == nil || window.NativeWindow() == nil {
+		return
+	}
+	if application.Get() != nil {
+		application.InvokeAsync(func() {
+			if ptr := window.NativeWindow(); ptr != nil {
+				fn(ptr)
+			}
+		})
+		return
+	}
+	if ptr := window.NativeWindow(); ptr != nil {
+		fn(ptr)
+	}
+}
+
 func unlockWebKitDisplayRefresh(window application.Window) {
-	if window == nil {
-		return
-	}
-	ptr := window.NativeWindow()
-	if ptr == nil {
-		return
-	}
-	C.dshUnlockWebKitDisplayRefresh(ptr)
+	runWithNativeWindowSync(window, func(ptr unsafe.Pointer) {
+		C.dshUnlockWebKitDisplayRefresh(ptr)
+	})
 }
 
 func applyNativeWindowBackground(window application.Window, colour application.RGBA) {
-	if window == nil {
-		return
-	}
-	ptr := window.NativeWindow()
-	if ptr == nil {
-		return
-	}
-	C.dshApplyWindowBackground(ptr, C.int(colour.Red), C.int(colour.Green), C.int(colour.Blue))
+	runWithNativeWindowAsync(window, func(ptr unsafe.Pointer) {
+		C.dshApplyWindowBackground(ptr, C.int(colour.Red), C.int(colour.Green), C.int(colour.Blue))
+	})
 }
 
 func teardownClosedWindowWebView(window application.Window) {
-	if window == nil {
-		return
-	}
-	ptr := window.NativeWindow()
-	if ptr == nil {
-		return
-	}
-	C.dshTeardownWindowWebView(ptr)
+	runWithNativeWindowSync(window, func(ptr unsafe.Pointer) {
+		C.dshTeardownWindowWebView(ptr)
+	})
 }
 
 func isPlatformDarkMode() bool {
@@ -699,11 +730,12 @@ func isPlatformDarkMode() bool {
 }
 
 func maxWebContentPhysFootprint(window ...application.Window) uint64 {
-	var ptr unsafe.Pointer
 	if len(window) > 0 && window[0] != nil {
-		ptr = window[0].NativeWindow()
+		runWithNativeWindowAsync(window[0], func(ptr unsafe.Pointer) {
+			C.dshRefreshTrackedWebContentPid(ptr)
+		})
 	}
-	return uint64(C.dshMaxWebContentPhysFootprint(ptr))
+	return uint64(C.dshMaxWebContentPhysFootprint(nil))
 }
 
 func isNativeWindowShown(window application.Window) bool {
@@ -713,17 +745,14 @@ func isNativeWindowShown(window application.Window) bool {
 	if window.IsVisible() {
 		return true
 	}
-	ptr := window.NativeWindow()
-	if ptr == nil {
-		return false
-	}
-	return bool(C.dshIsWindowShown(ptr))
+	var shown bool
+	runWithNativeWindowSync(window, func(ptr unsafe.Pointer) {
+		shown = bool(C.dshIsWindowShown(ptr))
+	})
+	return shown
 }
 
 func purgeWebViewMemoryCache(window ...application.Window) {
-	var ptr unsafe.Pointer
-	if len(window) > 0 && window[0] != nil {
-		ptr = window[0].NativeWindow()
-	}
-	C.dshPurgeWebViewMemoryCache(ptr)
+	_ = window
+	C.dshPurgeWebViewMemoryCache(nil)
 }

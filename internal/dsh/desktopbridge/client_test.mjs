@@ -599,6 +599,41 @@ assert.equal(opened.length, openedCountBefore, "non-existent session must not be
 window.__DSH_DESKTOP_OPEN_SESSION__("session-archived", 89);
 await flushMicrotasks();
 assert.equal(opened.length, openedCountBefore, "archived session must not be opened and must fall back");
+
+// 验证同一事件循环内的多次 store 变更会合并为单次 reportSessions，且海量会话（>48）会被裁剪但保留运行中/当前/最近可见会话
+{
+  const byId = {};
+  const ids = [];
+  for (let i = 0; i < 90; i++) {
+    const id = `session-idle-${String(i).padStart(3, "0")}`;
+    byId[id] = { id, title: `Idle ${i}`, running: false, updatedAt: 1000 + i };
+    ids.push(id);
+  }
+  byId["session-run-old"] = { id: "session-run-old", title: "Running Old", running: true, updatedAt: 1 };
+  byId["session-cur-old"] = { id: "session-cur-old", title: "Current Old", running: false, updatedAt: 2 };
+  byId["session-blank-new"] = { id: "session-blank-new", title: "Blank New", blank: true, running: false, updatedAt: 99999 };
+  byId["session-sub-new"] = { id: "session-sub-new", title: "Sub New", origin: "subagent", running: false, updatedAt: 99998 };
+  ids.push("session-run-old", "session-cur-old", "session-blank-new", "session-sub-new");
+  snapshot = { phase: "ready", byId, ids, current: "session-cur-old" };
+  workspaceSnapshot.archivedSessionIds = ["session-idle-089"];
+
+  const beforeBurst = reportedSessions.length;
+  listListener();
+  workspaceListener();
+  listListener();
+  await flushMicrotasks();
+  assert.equal(reportedSessions.length, beforeBurst + 1, "same-tick burst must coalesce into one reportSessions RPC");
+  const capped = reportedSessions[reportedSessions.length - 1];
+  const cappedIds = new Set(capped.sessions.map((s) => s.id));
+  assert.ok(capped.sessions.length <= 36, `large session snapshot must be capped, got ${capped.sessions.length}`);
+  assert.ok(cappedIds.has("session-run-old"), "running session must always survive capping");
+  assert.ok(cappedIds.has("session-cur-old"), "current session must always survive capping");
+  assert.ok(cappedIds.has("session-idle-088"), "most recent visible idle session must survive capping");
+  assert.equal(cappedIds.has("session-idle-089"), false, "archived idle session must be omitted when capping");
+  assert.equal(cappedIds.has("session-blank-new"), false, "blank idle session must be omitted when capping");
+  assert.equal(cappedIds.has("session-sub-new"), false, "subagent idle session must be omitted when capping");
+  assert.equal(cappedIds.has("session-idle-000"), false, "oldest idle session must be pruned when capping");
+}
 console.log("ok - current session reporting and deleted/archived fallback verified");
 
 // Test IDEA-inspired low-contrast eye-care dark theme (idea-dark) & AppearanceRow slot

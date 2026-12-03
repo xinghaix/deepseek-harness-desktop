@@ -259,4 +259,33 @@ func TestInMemorySessionRecoveryAndWebContentTerminationHook(t *testing.T) {
 	_ = maxWebContentPhysFootprint()
 }
 
+func TestDeferredStartupWindowLifecycle(t *testing.T) {
+	t.Setenv("DSH_DESKTOP_STATE_DIR", t.TempDir())
+	s := New(nil)
+	defer func() { _ = s.Close() }()
+
+	// 无历史成功配置时，PrestartPersistedLaunch 必须返回 false，走立即创建启动窗分支
+	if s.PrestartPersistedLaunch() {
+		t.Fatal("PrestartPersistedLaunch() = true without persisted launch, want false")
+	}
+
+	// 热启动兜底计时器可被正常设定与取消且不会 panic
+	s.prestartAutoOpen.Store(true)
+	s.ScheduleStartupWindowFallback()
+	s.startupWindowMu.Lock()
+	armed := s.startupFallbackTimer != nil
+	s.startupWindowMu.Unlock()
+	if !armed {
+		t.Fatal("ScheduleStartupWindowFallback must arm fallback timer when prestartAutoOpen is true")
+	}
+	s.cancelStartupWindowFallback()
+	s.startupWindowMu.Lock()
+	cleared := s.startupFallbackTimer == nil
+	s.startupWindowMu.Unlock()
+	if !cleared {
+		t.Fatal("cancelStartupWindowFallback must stop and clear fallback timer")
+	}
+}
+
+
 

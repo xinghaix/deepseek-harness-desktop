@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 const RUN_WAIT = 350;
 const POLL = 450;
 const NORMAL_POLL = 3000;
+const ACTIVE_GRACE_MS = 10000;
 const LOG_LIMIT = 4096;
 const pendingKinds = { "approval/request": "approval", "user-questions/request": "question" };
 const slot = Symbol.for("deepseek-harness-desktop.notifications.host");
@@ -18,10 +19,20 @@ export function observeNotifications(ctx, send, readPrefs) {
 	let prefs = prior?.prefs || null;
 	let establishBaseline = prior === undefined;
 	let nextPrefsAt = 0;
+	let activeUntil = Date.now() + ACTIVE_GRACE_MS;
 	let poll;
+	let pollDelay = 0;
 	let outbound = Promise.resolve();
 	let queueSize = 0;
 	const timers = new Map();
+	const markActive = (wake = false) => {
+		activeUntil = Math.max(activeUntil, Date.now() + ACTIVE_GRACE_MS);
+		if (wake && !disposed && poll !== undefined && pollDelay > POLL && prefs?.enabled) {
+			clearTimeout(poll);
+			pollDelay = POLL;
+			poll = setTimeout(scan, POLL);
+		}
+	};
 	const isSession = (session) => {
 		const id = session?.id || session?.header?.id;
 		if (!id || session?.header?.origin === "subagent" || !session?.header?.cwd) return false;
@@ -52,9 +63,13 @@ export function observeNotifications(ctx, send, readPrefs) {
 		return agent && get("goal")?.get?.(agent);
 	};
 	const setRunning = (id, isRunning) => {
+		if (isRunning) markActive(true);
 		if (isRunning === running.has(id)) return;
 		if (isRunning) running.add(id);
-		else running.delete(id);
+		else {
+			running.delete(id);
+			markActive(false);
+		}
 		report("running", id, "active", !isRunning);
 	};
 	const flush = (id) => {
@@ -93,7 +108,10 @@ export function observeNotifications(ctx, send, readPrefs) {
 			remember(plans, id, data.callId);
 		}
 		if (type === "tool/result" && plans.has(id) && plans.get(id) === data?.message?.toolCallId) plans.delete(id);
-		if (type === "tool/ptc-dispatch" && data?.name === "ask_user_question" && turns.has(id) && candidates.size < LOG_LIMIT) candidates.add(id);
+		if (type === "tool/ptc-dispatch" && data?.name === "ask_user_question" && turns.has(id) && candidates.size < LOG_LIMIT) {
+			candidates.add(id);
+			markActive(true);
+		}
 		if (type === "turn/start") {
 			started(id, data?.turn);
 			return;
@@ -101,6 +119,7 @@ export function observeNotifications(ctx, send, readPrefs) {
 		if (type === "goal/change") {
 			const kind = data?.operation === "complete" ? "completed" : data?.operation === "block" ? "interrupted" : "";
 			if (!kind) return;
+			markActive(true);
 			remember(goals, id, turns.get(id)?.turn);
 			remember(outcomes, id, { key:`goal:${seq}`, kind, goal:true, allowed: prefs?.enabled === true && prefs[kind] !== false });
 			later(id);
@@ -126,6 +145,7 @@ export function observeNotifications(ctx, send, readPrefs) {
 		}),
 		ctx.on("api-session/error", (id) => {
 			if (!isSession(sessionFor(id)) || Date.now() - (turns.get(id)?.finalAt || 0) < 800 || outcomes.has(id)) return;
+			markActive(true);
 			remember(outcomes, id, { kind:"error", key:`error:${randomUUID()}`, fallback:true, allowed: prefs?.enabled === true && prefs.error !== false });
 			later(id, 650);
 		}),
@@ -148,7 +168,9 @@ export function observeNotifications(ctx, send, readPrefs) {
 		nextPrefsAt = Date.now() + 30000;
 		if (enabledNow && poll !== undefined) {
 			establishBaseline = true;
+			markActive(false);
 			clearTimeout(poll);
+			pollDelay = 0;
 			poll = setTimeout(scan, 0);
 		}
 	};
@@ -192,8 +214,24 @@ export function observeNotifications(ctx, send, readPrefs) {
 				}
 			}
 			establishBaseline = false;
+			if (running.size > 0 || pending.size > 0 || candidates.size > 0 || outcomes.size > 0) {
+				activeUntil = Math.max(activeUntil, Date.now() + ACTIVE_GRACE_MS);
+			}
 		} catch { /* 保持最后一次可信快照 */ }
-		finally { if (!disposed) poll = setTimeout(scan, prefs?.enabled || pending.size ? POLL : NORMAL_POLL); }
+		finally {
+			if (!disposed) {
+				const fast = pending.size > 0 || (
+					prefs?.enabled === true && (
+						running.size > 0 ||
+						candidates.size > 0 ||
+						outcomes.size > 0 ||
+						Date.now() < activeUntil
+					)
+				);
+				pollDelay = fast ? POLL : NORMAL_POLL;
+				poll = setTimeout(scan, pollDelay);
+			}
+		}
 	}
 	void scan();
 	return {

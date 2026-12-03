@@ -17,12 +17,18 @@ func (d *Service) emitStatusChanged() {
 		switch d.Status().State {
 		case "running":
 			if d.prestartAutoOpen.CompareAndSwap(true, false) {
+				d.cancelStartupWindowFallback()
 				go func() {
-					_ = d.OpenDSH()
+					if err := d.OpenDSH(); err != nil {
+						d.EnsureStartupWindow(true)
+					}
 				}()
 			}
 		case "failed", "stopped":
-			d.prestartAutoOpen.Store(false)
+			if d.prestartAutoOpen.CompareAndSwap(true, false) {
+				d.cancelStartupWindowFallback()
+				go d.EnsureStartupWindow(true)
+			}
 		}
 	}
 	d.statusEmitMu.Lock()

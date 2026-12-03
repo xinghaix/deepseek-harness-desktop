@@ -3,7 +3,9 @@ import {
   apply as applyWebviewBoot,
   authCookieNameForHost,
   collectStaleAuthCookies,
+  createComboAliasRegistry,
   createLoopbackWebViewMiddleware,
+  enhanceIndexHtmlWithComboAliases,
   injectLoadBundle,
   installLegacyInternalUpdateCompat,
   stripComboPreloads,
@@ -343,6 +345,49 @@ assert.equal(globalThis.__loaded, "from-eval");
       },
     });
     assert.equal(process.env.NODE_COMPILE_CACHE, "/tmp/user-custom-cache", "user-configured NODE_COMPILE_CACHE must be preserved");
+
+    // 升级安全门控：若未来 DSH 移除或只读化 webServer.gzip，tapIndex 必须退回 stripComboPreloads，绝不改写 bootstrap script src 导致 404
+    let tapWithoutGzip = null;
+    applyWebviewBoot({
+      webServer: {
+        tapIndex(fn) { tapWithoutGzip = fn; },
+      },
+      on() {},
+      effect(fn) {
+        const d = fn();
+        if (typeof d === "function") disposers.push(d);
+      },
+    });
+    const upgradeHtml = [
+      "<!doctype html><html><head>",
+      '<link rel="preload" as="script" href="/plugins/??a/client.js&amp;rev=1">',
+      '<script src="/plugins/??boot/client.js&amp;rev=1"></script>',
+      "</head><body></body></html>",
+    ].join("");
+    const degradedHtml = tapWithoutGzip(upgradeHtml);
+    assert.equal(degradedHtml.includes('rel="preload"'), false, "raw preload must still be stripped when gzip hook is unavailable");
+    assert.equal(degradedHtml.includes("__dsh_combo_"), false, "must NOT rewrite script src to short alias when server middleware is inactive");
+    assert.ok(degradedHtml.includes('<script src="/plugins/??boot/client.js&amp;rev=1"></script>'), "bootstrap script src must remain intact for fallback");
+
+    // 当 webServer.gzip 可写并成功挂载时，tapIndex 才启用短路径改写，卸载后自动恢复降级
+    let tapWithGzip = null;
+    const gzipDisposers = [];
+    const writableWebServer = {
+      tapIndex(fn) { tapWithGzip = fn; },
+      gzip: null,
+    };
+    applyWebviewBoot({
+      webServer: writableWebServer,
+      on() {},
+      effect(fn) {
+        const d = fn();
+        if (typeof d === "function") gzipDisposers.push(d);
+      },
+    });
+    const activeHtml = tapWithGzip(upgradeHtml);
+    assert.ok(activeHtml.includes("__dsh_combo_"), "active gzip middleware must enable short alias rewrite");
+    for (const d of gzipDisposers) d();
+    assert.equal(tapWithGzip(upgradeHtml).includes("__dsh_combo_"), false, "disposed middleware must disable short alias rewrite");
   } finally {
     for (const d of disposers) d();
     globalThis.setTimeout = origSetTimeout;
@@ -351,6 +396,174 @@ assert.equal(globalThis.__loaded, "from-eval");
     else process.env.NODE_COMPILE_CACHE = prevCache;
     if (prevManaged === undefined) delete process.env.DSH_DESKTOP_MANAGED_COMPILE_CACHE;
     else process.env.DSH_DESKTOP_MANAGED_COMPILE_CACHE = prevManaged;
+  }
+}
+
+// 验证短路径 combo 别名映射、HTML 预加载重写、服务端透明路由重写与客户端 <script src> 热路径 + XHR 回退
+{
+  const reg = createComboAliasRegistry(2);
+  const bootCombo = "/plugins/??@deepseek-ai/dsh-client-modules/client.js&rev=boot1";
+  const appCombo1 = "plugins/??@deepseek-ai/dsh-a/client.js,@deepseek-ai/dsh-b/client.js&rev=app1";
+  const appCombo2 = "/plugins/??@deepseek-ai/dsh-c/client.js&rev=app2";
+
+  const shortBoot = reg.register(bootCombo);
+  const shortApp1 = reg.register(appCombo1);
+  assert.match(shortBoot, /^\/plugins\/__dsh_combo_[a-f0-9]{24}\.js$/);
+  assert.equal(reg.register("/" + appCombo1), shortApp1, "leading slash normalization must produce identical short alias");
+  assert.equal(reg.resolve(shortBoot), bootCombo);
+  assert.equal(reg.resolve(shortApp1), "/" + appCombo1);
+  // 达到容量上限 2 时淘汰最早条目
+  const shortApp2 = reg.register(appCombo2);
+  assert.equal(reg.size, 2);
+  assert.equal(reg.resolve(shortBoot), "");
+  assert.equal(reg.resolve(shortApp2), appCombo2);
+
+  // 服务端中间件重写 GET/HEAD 短路径，放行未知路径与非 GET/HEAD
+  const mw = createLoopbackWebViewMiddleware(reg);
+  const getReq = { method: "GET", url: shortApp1, headers: {} };
+  let nextCalls = 0;
+  mw(getReq, {}, () => { nextCalls++; });
+  assert.equal(nextCalls, 1);
+  assert.equal(getReq.url, "/" + appCombo1);
+
+  const headReq = { method: "HEAD", url: shortApp2 + "?v=1", headers: {} };
+  mw(headReq, {}, () => { nextCalls++; });
+  assert.equal(headReq.url, appCombo2);
+
+  const postReq = { method: "POST", url: shortApp1, headers: {} };
+  mw(postReq, {}, () => { nextCalls++; });
+  assert.equal(postReq.url, shortApp1, "POST must not be rewritten");
+
+  const unknownReq = { method: "GET", url: "/plugins/__dsh_combo_000000000000000000000000.js", headers: {} };
+  mw(unknownReq, {}, () => { nextCalls++; });
+  assert.equal(unknownReq.url, "/plugins/__dsh_combo_000000000000000000000000.js");
+
+  // HTML 重写：剥离原始长 preload、改写静态 bootstrap script src、仅对 batches 注入短 preload 与别名表（不得把单包 rows 误加入 preload）
+  const htmlReg = createComboAliasRegistry();
+  const singleRowUrl = "plugins/??@deepseek-ai/dsh-single-row/client.js&rev=r1";
+  const sampleHtml = [
+    "<!doctype html><html><head>",
+    `<link rel="preload" as="script" href="/${appCombo1.replaceAll("&", "&amp;")}">`,
+    `<script src="${bootCombo.replaceAll("&", "&amp;")}"></script>`,
+    `<script>globalThis["__DSH_BOOT__"] = ${JSON.stringify({
+      batches: [{ phase: "application", url: appCombo1, members: ["@deepseek-ai/dsh-a", "@deepseek-ai/dsh-b"] }],
+      rows: [{ id: "@deepseek-ai/dsh-single-row", url: singleRowUrl }],
+    })}</script>`,
+    "<script>globalThis.__DSH_BOOT_KICK__&&globalThis.__DSH_BOOT_KICK__();</script>",
+    "</head><body></body></html>",
+  ].join("");
+  const enhanced = enhanceIndexHtmlWithComboAliases(sampleHtml, htmlReg);
+  const expectedShortBoot = htmlReg.register(bootCombo);
+  const expectedShortApp1 = htmlReg.register(appCombo1);
+  assert.equal(enhanced.includes(`href="/${appCombo1.replaceAll("&", "&amp;")}"`), false, "raw long preload must be stripped");
+  assert.ok(enhanced.includes(`<script src="${expectedShortBoot}"></script>`), "static bootstrap script src must use short path");
+  assert.ok(enhanced.includes(`<link rel="preload" as="script" href="${expectedShortApp1}">`), "application batch must emit short native preload");
+  assert.equal((enhanced.match(/<link rel="preload" as="script"/g) || []).length, 1, "must emit preload ONLY for application batches, not per-plugin rows");
+  assert.equal(htmlReg.size, 2, "must register ONLY bootstrap + application batches");
+  assert.ok(enhanced.includes("__DSH_COMBO_ALIASES__"), "alias map must be injected");
+  assert.ok(
+    enhanced.indexOf("__DSH_COMBO_ALIASES__") < enhanced.indexOf("__DSH_BOOT_KICK__"),
+    "alias map must appear before __DSH_BOOT_KICK__",
+  );
+
+  // 客户端热路径：有短别名且具备真实 DOM script 能力时走原生 <script src>，不触发 XHR/eval；失败时回退 XHR
+  const appendedScripts = [];
+  const xhrRequests = [];
+  function FakeScript() {
+    this._src = "";
+    this._listeners = { load: [], error: [] };
+  }
+  Object.defineProperty(FakeScript.prototype, "src", {
+    configurable: true,
+    enumerable: true,
+    get() { return this._src; },
+    set(v) { this._src = String(v); },
+  });
+  FakeScript.prototype.addEventListener = function (type, fn) {
+    (this._listeners[type] ||= []).push(fn);
+  };
+  FakeScript.prototype.removeEventListener = function (type, fn) {
+    const list = this._listeners[type];
+    if (!list) return;
+    const idx = list.indexOf(fn);
+    if (idx >= 0) list.splice(idx, 1);
+  };
+  FakeScript.prototype.dispatch = function (type) {
+    for (const fn of [...(this._listeners[type] || [])]) fn();
+  };
+
+  function FakeNode() {}
+  FakeNode.prototype.appendChild = function (child) {
+    appendedScripts.push(child);
+    child.parentNode = { removeChild() {} };
+    return child;
+  };
+  const head = new FakeNode();
+  const prevNode = globalThis.Node;
+  const prevElement = globalThis.Element;
+  const prevXHR = globalThis.XMLHttpRequest;
+  const prevBoot = globalThis.__DSH_BOOT__;
+  const prevAliases = globalThis.__DSH_COMBO_ALIASES__;
+  try {
+    globalThis.HTMLScriptElement = FakeScript;
+    globalThis.Node = FakeNode;
+    globalThis.Element = undefined;
+    globalThis.document = {
+      head,
+      documentElement: { dataset: {} },
+      createElement(tag) {
+        assert.equal(tag, "script");
+        return new FakeScript();
+      },
+    };
+    globalThis.__DSH_COMBO_ALIASES__ = {
+      [appCombo1]: expectedShortApp1,
+    };
+    globalThis.__DSH_BOOT__ = {
+      batches: [{ phase: "application", url: appCombo1 }],
+    };
+    globalThis.XMLHttpRequest = function FakeXHR() {
+      this.open = (_m, url) => { this._url = url; xhrRequests.push(url); };
+      this.send = () => {
+        this.status = 200;
+        this.responseText = "globalThis.__fallbackEvalRan = true;";
+        queueMicrotask(() => this.onload && this.onload());
+      };
+    };
+
+    (0, eval)(table[0].text);
+    // prefetchBootBatches 命中短别名后不得再发 XHR
+    globalThis.__DSH_BOOT_KICK__();
+    assert.equal(xhrRequests.length, 0, "short-aliased boot batches must not duplicate-download via XHR");
+
+    // 1) 热路径成功：走原生 <script src="/plugins/__dsh_combo_...">
+    const p1 = globalThis.__DSH_TRANSPORT__.loadBundle(appCombo1);
+    assert.equal(appendedScripts.length, 1);
+    assert.equal(appendedScripts[0]._src, expectedShortApp1);
+    assert.equal(xhrRequests.length, 0);
+    appendedScripts[0].dispatch("load");
+    await p1;
+
+    // 2) <script> 加载失败时自动回退到 XHR + eval
+    const failCombo = "plugins/??@deepseek-ai/dsh-fail/client.js&rev=f1";
+    const shortFail = htmlReg.register(failCombo);
+    globalThis.__DSH_COMBO_ALIASES__[failCombo] = shortFail;
+    globalThis.__fallbackEvalRan = false;
+    const p2 = globalThis.__DSH_TRANSPORT__.loadBundle(failCombo);
+    assert.equal(appendedScripts.length, 2);
+    assert.equal(appendedScripts[1]._src, shortFail);
+    appendedScripts[1].dispatch("error");
+    await p2;
+    assert.equal(xhrRequests.length, 1);
+    assert.equal(xhrRequests[0], "/" + failCombo);
+    assert.equal(globalThis.__fallbackEvalRan, true);
+  } finally {
+    globalThis.Node = prevNode;
+    globalThis.Element = prevElement;
+    globalThis.XMLHttpRequest = prevXHR;
+    globalThis.__DSH_BOOT__ = prevBoot;
+    globalThis.__DSH_COMBO_ALIASES__ = prevAliases;
+    delete globalThis.__fallbackEvalRan;
   }
 }
 

@@ -92,8 +92,10 @@ func main() {
 		},
 	})
 
-	// 优先异步拉起上次验证成功的 dsh web，与宿主菜单、启动窗、托盘初始化完全并行。
-	service.PrestartPersistedLaunch()
+	// 优先异步拉起上次验证成功的 dsh web，与宿主菜单、托盘初始化完全并行。
+	// 若命中有效历史配置，热路径延迟创建 Management 启动窗（仅在失败或超过阈值未就绪时弹出），
+	// 避免冷启动先起/再毁第 1 个 WKWebView 进程。
+	prestarting := service.PrestartPersistedLaunch()
 
 	// 桌面动作放进各平台宿主菜单（macOS 应用菜单 / Windows·Linux「文件」），
 	// 不再单独挂「设置」。Edit role 仍负责把焦点 WebView 接到系统剪贴板快捷键。
@@ -102,14 +104,11 @@ func main() {
 		service.HandleAppReopen()
 	})
 
-	management := app.Window.NewWithOptions(desktop.ManagementWindowOptions("/"))
 	service.StartTrayIfEnabled()
-	desktop.TuneNativeWebView(management)
-	if management != nil {
-		management.RegisterHook(events.Common.WindowRuntimeReady, func(*application.WindowEvent) {
-			desktop.TuneNativeWebView(management)
-			service.MarkUpdateHealthyOnce()
-		})
+	if !prestarting {
+		service.EnsureStartupWindow(false)
+	} else {
+		service.ScheduleStartupWindowFallback()
 	}
 
 	if err := app.Run(); err != nil {

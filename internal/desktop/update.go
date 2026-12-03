@@ -36,6 +36,8 @@ func (s *Service) SetAutoCheckUpdate(enabled bool) (update.Snapshot, error) {
 func (s *Service) Close() error {
 	s.closeOnce.Do(func() {
 		s.closing.Store(true)
+		s.prestartAutoOpen.Store(false)
+		s.cancelStartupWindowFallback()
 		if s.stopAuto != nil {
 			s.stopAuto()
 		}

@@ -5,12 +5,27 @@ export const name = "desktop-webview-boot";
 export const inject = ["webServer"];
 
 // WKWebView cannot load long combo <script src="/plugins/??...">.
-// Fast path: one XHR of the full combo (desktop raises Node
-// max-http-header-size so this no longer 431s). Slow path: on 431,
-// expand to per-package ?? URLs with bounded concurrency.
+// Primary fast path: server maps long combo URLs to short immutable paths
+// (/plugins/__dsh_combo_<hash>.js) so WKWebView loads them via native
+// <script src> (enabling off-main-thread parsing and JSC bytecode cache).
+// Fallback fast path: one XHR of the full combo + eval (desktop raises Node
+// max-http-header-size so this no longer 431s). Slow path: on 431, expand to
+// per-package ?? URLs with bounded concurrency.
+const COMBO_ALIAS_PREFIX = "/plugins/__dsh_combo_";
+const COMBO_ALIAS_SUFFIX = ".js";
+const COMBO_ALIAS_MAX_ENTRIES = 128;
+
 const LOAD_BUNDLE = `(function () {
   var CONCURRENCY = 8;
   var xhrCache = Object.create(null);
+  var scriptLoadCache = Object.create(null);
+  var origSrcDesc = typeof HTMLScriptElement !== "undefined" && HTMLScriptElement.prototype
+    ? Object.getOwnPropertyDescriptor(HTMLScriptElement.prototype, "src")
+    : null;
+  var origSrcSet = origSrcDesc && typeof origSrcDesc.set === "function" ? origSrcDesc.set : null;
+  var origAppendChild = typeof Node !== "undefined" && Node.prototype && typeof Node.prototype.appendChild === "function"
+    ? Node.prototype.appendChild
+    : null;
 
   function parseCombo(url) {
     var text = String(url == null ? "" : url);
@@ -396,6 +411,82 @@ const LOAD_BUNDLE = `(function () {
   }
   hookModuleLoader();
 
+  function resolveShortComboURL(url) {
+    var aliases = globalThis.__DSH_COMBO_ALIASES__;
+    if (!aliases || typeof aliases !== "object") return "";
+    var key = cacheKey(url);
+    var shortUrl = aliases[key];
+    return typeof shortUrl === "string" && shortUrl.indexOf("/plugins/__dsh_combo_") === 0 ? shortUrl : "";
+  }
+
+  function canLoadViaScriptTag() {
+    return (
+      typeof document !== "undefined" &&
+      document &&
+      typeof document.createElement === "function" &&
+      Boolean(document.head || document.documentElement) &&
+      typeof origSrcSet === "function" &&
+      typeof origAppendChild === "function"
+    );
+  }
+
+  function loadViaScriptTag(shortUrl) {
+    if (scriptLoadCache[shortUrl]) return scriptLoadCache[shortUrl];
+    var pending = new Promise(function (resolve, reject) {
+      var container = document.head || document.documentElement;
+      if (!container) {
+        delete scriptLoadCache[shortUrl];
+        reject(new Error("desktop-webview-boot: no script container for " + shortUrl));
+        return;
+      }
+      hookModuleLoader();
+      var script = document.createElement("script");
+      script.async = true;
+      var settled = false;
+      function cleanup() {
+        if (typeof script.removeEventListener === "function") {
+          script.removeEventListener("load", onLoad);
+          script.removeEventListener("error", onError);
+        } else {
+          script.onload = null;
+          script.onerror = null;
+        }
+      }
+      function onLoad() {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        hookModuleLoader();
+        resolve();
+      }
+      function onError() {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        delete scriptLoadCache[shortUrl];
+        try {
+          if (script.parentNode) script.parentNode.removeChild(script);
+        } catch (_) {}
+        reject(new Error("desktop-webview-boot: script load error for " + shortUrl));
+      }
+      if (typeof script.addEventListener === "function") {
+        script.addEventListener("load", onLoad);
+        script.addEventListener("error", onError);
+      } else {
+        script.onload = onLoad;
+        script.onerror = onError;
+      }
+      try {
+        origSrcSet.call(script, shortUrl);
+        origAppendChild.call(container, script);
+      } catch (err) {
+        onError();
+      }
+    });
+    scriptLoadCache[shortUrl] = pending;
+    return pending;
+  }
+
   function loadViaXHR(url) {
     var key = cacheKey(url);
     return fetchViaXHR(url).then(function (source) {
@@ -403,6 +494,13 @@ const LOAD_BUNDLE = `(function () {
       hookModuleLoader();
       (0, eval)(source);
       hookModuleLoader();
+    });
+  }
+
+  function loadViaXHRWithFallback(url) {
+    return loadViaXHR(url).catch(function (err) {
+      if (!err || err.status !== 431) throw err;
+      return loadParallel(url);
     });
   }
 
@@ -441,24 +539,29 @@ const LOAD_BUNDLE = `(function () {
   }
 
   function loadBundle(url) {
-    return loadViaXHR(url).catch(function (err) {
-      if (!err || err.status !== 431) throw err;
-      return loadParallel(url);
-    });
+    var shortUrl = resolveShortComboURL(url);
+    if (shortUrl && canLoadViaScriptTag()) {
+      return loadViaScriptTag(shortUrl).catch(function () {
+        return loadViaXHRWithFallback(url);
+      });
+    }
+    return loadViaXHRWithFallback(url);
   }
 
-  // 在 <head> 注入的 __DSH_BOOT__.batches 就绪后立即并发启动 XHR 预取，
-  // 使 application 批次与 vendor.js / index.js 下载、解析完全并行。
+  // 在 <head> 注入的 __DSH_BOOT__.batches 就绪后立即预取：
+  // 命中服务端短路径别名时已由原生 <link rel="preload" as="script"> 预加载进 WebKit 缓存，
+  // 避免 XHR 重复下载并分配大块 JS 字符串；无别名时回退 XHR 并发预取。
   function prefetchBootBatches() {
     hookModuleLoader();
     var boot = globalThis.__DSH_BOOT__;
     var batches = boot && Array.isArray(boot.batches) ? boot.batches : null;
     if (!batches) return;
+    var useScriptTag = canLoadViaScriptTag();
     for (var i = 0; i < batches.length; i++) {
       var batch = batches[i];
-      if (batch && typeof batch.url === "string" && batch.url) {
-        fetchViaXHR(batch.url).catch(function () {});
-      }
+      if (!batch || typeof batch.url !== "string" || !batch.url) continue;
+      if (useScriptTag && resolveShortComboURL(batch.url)) continue;
+      fetchViaXHR(batch.url).catch(function () {});
     }
   }
   globalThis.__DSH_BOOT_KICK__ = prefetchBootBatches;
@@ -525,8 +628,159 @@ const LOAD_BUNDLE = `(function () {
   }
 })();`;
 
+export function normalizeComboRoute(rawUrl) {
+  if (typeof rawUrl !== "string") return "";
+  const decoded = rawUrl.trim().replaceAll("&amp;", "&");
+  const at = decoded.indexOf("plugins/??");
+  if (at === -1) return "";
+  return "/" + decoded.slice(at);
+}
+
+export function createComboAliasRegistry(maxEntries = COMBO_ALIAS_MAX_ENTRIES) {
+  const limit = Number.isInteger(maxEntries) && maxEntries > 0 ? maxEntries : COMBO_ALIAS_MAX_ENTRIES;
+  const shortToCanonical = new Map();
+  return {
+    register(rawUrl) {
+      const canonical = normalizeComboRoute(rawUrl);
+      if (!canonical) return "";
+      const hash = createHash("sha256").update(canonical).digest("hex").slice(0, 24);
+      const shortPath = `${COMBO_ALIAS_PREFIX}${hash}${COMBO_ALIAS_SUFFIX}`;
+      if (shortToCanonical.has(shortPath)) {
+        shortToCanonical.delete(shortPath);
+      }
+      shortToCanonical.set(shortPath, canonical);
+      while (shortToCanonical.size > limit) {
+        const oldest = shortToCanonical.keys().next().value;
+        if (oldest === undefined) break;
+        shortToCanonical.delete(oldest);
+      }
+      return shortPath;
+    },
+    resolve(rawReqUrl) {
+      if (typeof rawReqUrl !== "string" || !rawReqUrl) return "";
+      const q = rawReqUrl.indexOf("?");
+      const pathname = q === -1 ? rawReqUrl : rawReqUrl.slice(0, q);
+      if (!pathname.startsWith(COMBO_ALIAS_PREFIX) || !pathname.endsWith(COMBO_ALIAS_SUFFIX)) {
+        return "";
+      }
+      return shortToCanonical.get(pathname) || "";
+    },
+    get size() {
+      return shortToCanonical.size;
+    },
+  };
+}
+
 export function stripComboPreloads(html) {
-  return html.replace(/<link\s+rel="preload"\s+as="script"\s+href="\/plugins\/\?\?[^"]*">/g, "");
+  return html.replace(/<link\s+rel="preload"\s+as="script"\s+href="\/?plugins\/\?\?[^"]*">/g, "");
+}
+
+function extractJsonArrayAfterKey(text, key) {
+  const token = `"${key}":`;
+  const at = text.indexOf(token);
+  if (at === -1) return null;
+  let i = at + token.length;
+  while (i < text.length && (text[i] === " " || text[i] === "\t" || text[i] === "\n" || text[i] === "\r")) i++;
+  if (text[i] !== "[") return null;
+  const start = i;
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (; i < text.length; i++) {
+    const ch = text[i];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === "\"") inString = false;
+      continue;
+    }
+    if (ch === "\"") inString = true;
+    else if (ch === "[") depth++;
+    else if (ch === "]") {
+      depth--;
+      if (depth === 0) {
+        try {
+          return JSON.parse(text.slice(start, i + 1));
+        } catch {
+          return null;
+        }
+      }
+    }
+  }
+  return null;
+}
+
+export function enhanceIndexHtmlWithComboAliases(html, registry) {
+  if (typeof html !== "string" || !html) return html;
+  if (!registry || typeof registry.register !== "function") return stripComboPreloads(html);
+
+  const aliasMap = Object.create(null);
+  const preloadSet = new Set();
+  const scriptSrcSet = new Set();
+
+  // 1) 精确收集并剥离原始 <link rel="preload" as="script" href="/?plugins/??...">（即真正的 application batches）
+  let rewritten = html.replace(
+    /<link\s+rel="preload"\s+as="script"\s+href="(\/?plugins\/\?\?[^"]*)">/g,
+    (_full, rawHref) => {
+      const canonical = normalizeComboRoute(rawHref);
+      if (canonical) {
+        const shortPath = registry.register(canonical);
+        if (shortPath) {
+          aliasMap[canonical.slice(1)] = shortPath;
+          preloadSet.add(shortPath);
+        }
+      }
+      return "";
+    },
+  );
+
+  // 2) 把静态 <script src="/?plugins/??...">（bootstrap combo）重写为短路径
+  rewritten = rewritten.replace(
+    /(<script\b[^>]*\bsrc=")(\/?plugins\/\?\?[^"]*)(")/g,
+    (full, prefix, rawSrc, suffix) => {
+      const canonical = normalizeComboRoute(rawSrc);
+      if (!canonical) return full;
+      const shortPath = registry.register(canonical);
+      if (!shortPath) return full;
+      aliasMap[canonical.slice(1)] = shortPath;
+      scriptSrcSet.add(shortPath);
+      preloadSet.delete(shortPath);
+      return `${prefix}${shortPath}${suffix}`;
+    },
+  );
+
+  // 3) 精确解析 __DSH_BOOT__.batches（含嵌套数组，仅限 batches，不扫描单包 rows，避免重复预加载）
+  const batches = extractJsonArrayAfterKey(html, "batches");
+  if (Array.isArray(batches)) {
+    for (const batch of batches) {
+      const canonical = normalizeComboRoute(batch && batch.url);
+      if (!canonical) continue;
+      const shortPath = registry.register(canonical);
+      if (!shortPath) continue;
+      aliasMap[canonical.slice(1)] = shortPath;
+      if (!scriptSrcSet.has(shortPath) && batch.phase !== "bootstrap") {
+        preloadSet.add(shortPath);
+      }
+    }
+  }
+
+  const aliasKeys = Object.keys(aliasMap);
+  if (aliasKeys.length === 0) return rewritten;
+
+  const preloadMarkup = Array.from(preloadSet, (href) => `<link rel="preload" as="script" href="${href}">`).join("");
+  const aliasScript = `<script>globalThis.__DSH_COMBO_ALIASES__=Object.assign(globalThis.__DSH_COMBO_ALIASES__||{},${JSON.stringify(aliasMap).replaceAll("<", "\\u003c")});</script>`;
+  const injection = `${preloadMarkup}${aliasScript}`;
+
+  const kickMarker = "<script>globalThis.__DSH_BOOT_KICK__";
+  const kickAt = rewritten.indexOf(kickMarker);
+  if (kickAt !== -1) {
+    return rewritten.slice(0, kickAt) + injection + rewritten.slice(kickAt);
+  }
+  const headCloseAt = rewritten.indexOf("</head>");
+  if (headCloseAt !== -1) {
+    return rewritten.slice(0, headCloseAt) + injection + rewritten.slice(headCloseAt);
+  }
+  return injection + rewritten;
 }
 
 export function injectLoadBundle(table) {
@@ -594,8 +848,20 @@ function normalizeSetCookieList(existing) {
   return [String(existing)];
 }
 
-export function createLoopbackWebViewMiddleware() {
+export function createLoopbackWebViewMiddleware(comboAliasRegistry = null) {
   return function loopbackWebViewMiddleware(req, res, next) {
+    if (
+      comboAliasRegistry &&
+      typeof comboAliasRegistry.resolve === "function" &&
+      req &&
+      (req.method === "GET" || req.method === "HEAD") &&
+      typeof req.url === "string"
+    ) {
+      const resolved = comboAliasRegistry.resolve(req.url);
+      if (resolved) {
+        req.url = resolved;
+      }
+    }
     if (res && typeof res.writeHead === "function" && isRootDocumentGet(req)) {
       const activeCookieName = authCookieNameForHost(req.headers && req.headers.host);
       const rawCookie = req.headers && req.headers.cookie;
@@ -734,18 +1000,35 @@ export function apply(ctx) {
   } else {
     installLegacyInternalUpdateCompat(ctx);
   }
-  ctx.webServer.tapIndex(stripComboPreloads);
+  const comboAliasRegistry = createComboAliasRegistry();
+  let comboAliasActive = false;
+  ctx.webServer.tapIndex((html) =>
+    comboAliasActive ? enhanceIndexHtmlWithComboAliases(html, comboAliasRegistry) : stripComboPreloads(html),
+  );
   ctx.on("webserver/index-inject", injectLoadBundle);
 
   // 本机回环接口（127.0.0.1 / ::1）传输 13MB+ 客户端插件 combo 包时，
   // 实时 gzip 压缩与浏览器解压开销高达 ~220ms，而回环内存直传仅需 ~22ms；
-  // 同时自动清理历史随机端口残留的过期 dsh-auth-* Cookie（保持 SameSite=Strict 不变）。
+  // 同时将短路径 /plugins/__dsh_combo_<hash>.js 透明映射回完整 combo 路由（使 WKWebView
+  // 得以走原生 <script src> 启用后台编译与 JSC 字节码缓存），并清理历史过期 dsh-auth-* Cookie。
+  // 仅当中介挂载成功时才启用短路径改写，未来若 DSH 移除/只读化 webServer.gzip 则自动无感退回 XHR 路径，避免 404。
   if (ctx.webServer && "gzip" in ctx.webServer && typeof ctx.effect === "function") {
     ctx.effect(() => {
       const prevGzip = ctx.webServer.gzip;
-      ctx.webServer.gzip = createLoopbackWebViewMiddleware();
+      try {
+        ctx.webServer.gzip = createLoopbackWebViewMiddleware(comboAliasRegistry);
+        comboAliasActive = true;
+      } catch {
+        comboAliasActive = false;
+        return () => {};
+      }
       return () => {
-        ctx.webServer.gzip = prevGzip;
+        comboAliasActive = false;
+        try {
+          ctx.webServer.gzip = prevGzip;
+        } catch {
+          // 忽略只读回退失败
+        }
       };
     }, "desktop-webview-boot:disable-loopback-gzip");
   }

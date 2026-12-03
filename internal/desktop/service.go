@@ -72,6 +72,8 @@ type Service struct {
 	lastMemoryCachePurgeAt time.Time
 	healthyOnce              sync.Once
 	prestartAutoOpen         atomic.Bool
+	startupWindowMu          sync.Mutex
+	startupFallbackTimer     *time.Timer
 }
 
 func New(icon []byte) *Service {
@@ -102,16 +104,87 @@ func (d *Service) MarkUpdateHealthyOnce() {
 	})
 }
 
-// PrestartPersistedLaunch 在桌面进程初始化阶段异步预启动上次已验证成功的 DSH 配置，
-// 使 dsh web 子进程启动与管理页 WebView 自身加载并行执行；待 dsh web 就绪后由 Go 侧状态监听直接打开 Chat，
-// 避免绕经管理页 WebView 的多轮 IPC 往返。
-func (d *Service) PrestartPersistedLaunch() {
-	persisted, err := d.PersistedLaunch()
-	if err != nil || !persisted.Present || !persisted.LastStartSucceeded {
+const startupWindowFallbackDelay = 3 * time.Second
+
+// EnsureStartupWindow 幂等创建冷启动管理/配置窗（当 Chat 尚未打开时）。
+// showNow=false 用于 app.Run() 前创建（由 Wails 首次循环自动展示）；showNow=true 用于运行期补弹。
+func (d *Service) EnsureStartupWindow(showNow bool) {
+	if d.closing.Load() || d.quitStarted.Load() || d.allowQuit.Load() {
 		return
 	}
-	if strings.TrimSpace(persisted.Options.Executable) == "" {
+	app := application.Get()
+	if app == nil {
 		return
+	}
+	d.cancelStartupWindowFallback()
+	d.windowMu.Lock()
+	defer d.windowMu.Unlock()
+	if chat, ok := app.Window.GetByName(chatWindowName); ok && chat != nil {
+		return
+	}
+	window, ok := app.Window.GetByName(setupWindowName)
+	if !ok {
+		window = app.Window.NewWithOptions(ManagementWindowOptions("/"))
+		d.NoteManagementWindowURL("/")
+		TuneNativeWebView(window)
+		if window != nil {
+			window.RegisterHook(events.Common.WindowRuntimeReady, func(*application.WindowEvent) {
+				TuneNativeWebView(window)
+				d.MarkUpdateHealthyOnce()
+			})
+		}
+	}
+	if showNow && window != nil {
+		d.hookConfigWindow(window)
+		window.Show()
+		window.Focus()
+	}
+}
+
+// ScheduleStartupWindowFallback 在热启动路径下设定超时兜底：若 dsh web 在阈值内仍未就绪，
+// 自动弹出启动管理窗展示进度与日志；一旦提前进入 running 或失败则立即取消。
+func (d *Service) ScheduleStartupWindowFallback() {
+	if !d.prestartAutoOpen.Load() || d.closing.Load() {
+		return
+	}
+	d.startupWindowMu.Lock()
+	if d.closing.Load() || !d.prestartAutoOpen.Load() {
+		d.startupWindowMu.Unlock()
+		return
+	}
+	if d.startupFallbackTimer != nil {
+		d.startupFallbackTimer.Stop()
+	}
+	d.startupFallbackTimer = time.AfterFunc(startupWindowFallbackDelay, func() {
+		if d.closing.Load() || !d.prestartAutoOpen.Load() {
+			return
+		}
+		if d.Status().State == "running" {
+			return
+		}
+		d.EnsureStartupWindow(true)
+	})
+	d.startupWindowMu.Unlock()
+}
+
+func (d *Service) cancelStartupWindowFallback() {
+	d.startupWindowMu.Lock()
+	if d.startupFallbackTimer != nil {
+		d.startupFallbackTimer.Stop()
+		d.startupFallbackTimer = nil
+	}
+	d.startupWindowMu.Unlock()
+}
+
+// PrestartPersistedLaunch 在桌面进程初始化阶段异步预启动上次已验证成功的 DSH 配置，
+// 返回 true 表示已发起热启动（调用方可跳过首窗创建，等待 Go 侧就绪后直开 Chat）。
+func (d *Service) PrestartPersistedLaunch() bool {
+	persisted, err := d.PersistedLaunch()
+	if err != nil || !persisted.Present || !persisted.LastStartSucceeded {
+		return false
+	}
+	if strings.TrimSpace(persisted.Options.Executable) == "" {
+		return false
 	}
 	opts := persisted.Options
 	opts.Port = 0
@@ -119,12 +192,17 @@ func (d *Service) PrestartPersistedLaunch() {
 	go func() {
 		if err := d.Start(opts); err != nil {
 			d.prestartAutoOpen.Store(false)
+			d.EnsureStartupWindow(true)
 			return
 		}
 		if d.Status().State == "running" && d.prestartAutoOpen.CompareAndSwap(true, false) {
-			_ = d.OpenDSH()
+			d.cancelStartupWindowFallback()
+			if err := d.OpenDSH(); err != nil {
+				d.EnsureStartupWindow(true)
+			}
 		}
 	}()
+	return true
 }
 
 func (d *Service) ReportChatBusy(busy bool) {
@@ -228,6 +306,7 @@ func (d *Service) OpenDSH() error {
 	if err != nil {
 		return err
 	}
+	d.cancelStartupWindowFallback()
 	d.windowMu.Lock()
 	defer d.windowMu.Unlock()
 	// dsh web cookies are SameSite=Strict. Navigating the config WebView
@@ -311,6 +390,7 @@ func (d *Service) PresentRecoverySettings() error {
 // OpenManagement 把配置作为 Chat 上的模态打开，不隐藏 Chat。
 func (d *Service) OpenManagement() error {
 	d.prestartAutoOpen.Store(false)
+	d.cancelStartupWindowFallback()
 	app, err := desktopApp()
 	if err != nil {
 		return err
